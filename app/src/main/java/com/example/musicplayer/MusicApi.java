@@ -1,0 +1,509 @@
+package com.example.musicplayer;
+
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/** yinyueku.cn api.php：搜索 / 播放地址 / 封面 / 歌词 */
+public class MusicApi {
+    private static final String TAG = "MusicApi";
+    private static final String API = "https://www.yinyueku.cn/api.php";
+    private static final ExecutorService POOL = Executors.newFixedThreadPool(3);
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+
+    public interface ListCallback { void onResult(List<Song> songs, String error); }
+    public interface StringCallback { void onResult(String value, String error); }
+    public interface LyricCallback { void onResult(Lrc lrc, String error); }
+
+    /** 歌单：neteaseId 非空时走网易云官方榜单详情（给失效榜单补歌） */
+    public static class Playlist {
+        public final String id, name, source, category, neteaseId;
+        public int count;   // 歌曲数提示，首次加载后校正为实际数量
+        public Playlist(String id, String name, String source) {
+            this(id, name, source, "", null, 0);
+        }
+        public Playlist(String name, String category, String neteaseId, int count) {
+            this(neteaseId, name, "netease", category, neteaseId, count);
+        }
+        public Playlist(String id, String name, String source, String category, String neteaseId, int count) {
+            this.id = id; this.name = name; this.source = source;
+            this.category = category; this.neteaseId = neteaseId; this.count = count;
+        }
+    }
+
+    /**
+     * 内置歌单：yinyueku 失效的榜单改接网易云官方榜单（实测可用），
+     * 补不回来的空歌单（流行榜/DJ舞曲榜/试音人声/中文慢摇DJ）不再展示。
+     */
+    private static final Playlist[] SHEETS = {
+            // 官方榜单
+            new Playlist("飙升榜", "官方榜单", "19723756", 100),
+            new Playlist("热歌榜", "官方榜单", "3778678", 200),
+            new Playlist("新歌榜", "官方榜单", "3779629", 100),
+            new Playlist("原创榜", "官方榜单", "2884035", 100),
+            new Playlist("7785066739", "黑胶VIP热歌榜", "netease", "官方榜单", null, 50),
+            new Playlist("抖音热歌", "官方榜单", "2250011882", 81),
+            // 热门场景
+            new Playlist("music179300044856", "百听不厌", "my", "热门场景", null, 823),
+            new Playlist("music179300153426", "车载DJ", "my", "热门场景", null, 705),
+            new Playlist("music174727210412", "高效助眠", "my", "热门场景", null, 366),
+            new Playlist("music174723193145", "一人一首成名曲", "my", "热门场景", null, 320),
+            new Playlist("music17472336238", "K歌金曲", "my", "热门场景", null, 55),
+            // 曲风主题
+            new Playlist("music179300427690", "流行钢琴曲", "my", "曲风主题", null, 1000),
+            new Playlist("music174727460767", "红歌经典", "my", "曲风主题", null, 709),
+            new Playlist("music179300323178", "欧美流行", "my", "曲风主题", null, 245),
+            new Playlist("music179300550766", "流行吉他曲", "my", "曲风主题", null, 144),
+            new Playlist("music174723400571", "影视金曲", "my", "曲风主题", null, 100),
+            new Playlist("music174723516789", "动漫音乐", "my", "曲风主题", null, 100)
+    };
+
+    public static List<Playlist> sheets() {
+        List<Playlist> list = new ArrayList<>();
+        java.util.Collections.addAll(list, SHEETS);
+        return list;
+    }
+
+    /** 加载歌单：失效榜单改走网易云官方榜单，其余仍走 yinyueku */
+    public static void loadSheet(final Playlist p, final ListCallback cb) {
+        if (p.neteaseId != null && !p.neteaseId.isEmpty()) {
+            NeteaseApi.loadPlaylist(p.neteaseId, cb);
+            return;
+        }
+        POOL.execute(() -> {
+            try {
+                String body = "types=playlist&id=" + enc(p.id) + "&source=" + enc(p.source);
+                String resp = post(body);
+                if (resp == null) { deliverList(cb, null, "歌单加载失败"); return; }
+                String trimmed = resp.trim();
+                JSONArray arr = trimmed.startsWith("[") ? new JSONArray(trimmed) : new JSONArray();
+                List<Song> list = parseSongs(arr);
+                deliverList(cb, list, list.isEmpty() ? "这个歌单暂时没有歌曲" : null);
+            } catch (Throwable e) {
+                Log.e(TAG, "loadSheet failed", e);
+                deliverList(cb, null, "歌单加载失败：" + e.getMessage());
+            }
+        });
+    }
+
+    /**
+     * 搜索：主站(yinyueku) + 歌曲海 同时搜，合并去重后一起返回。
+     * 这样歌曲海的周杰伦原版《晴天》不会被主站的翻唱版挡住。
+     * 全失败时才回调错误。
+     */
+    public static void search(final String keyword, final ListCallback cb) {
+        POOL.execute(() -> {
+            try {
+                if (keyword == null || keyword.trim().isEmpty()) {
+                    deliverList(cb, null, "请输入关键词"); return;
+                }
+                String q = keyword.trim();
+                // 1) 主站
+                List<Song> mainList = new ArrayList<>();
+                try {
+                    String body = "types=search&search_meta=1&count=20&pages=1&name=" + enc(q);
+                    String resp = post(body);
+                    if (resp != null) {
+                        String trimmed = resp.trim();
+                        JSONArray arr = trimmed.startsWith("[")
+                                ? new JSONArray(trimmed)
+                                : new JSONObject(trimmed).optJSONArray("items");
+                        if (arr != null) mainList = parseSearchArray(arr);
+                    }
+                } catch (Throwable ignore) {}
+
+                // 2) 歌曲海（同步）
+                List<Song> gqhList = null;
+                try { gqhList = GequhaiApi.searchSync(q); } catch (Throwable ignore) {}
+
+                // 3) 合并：主站在前，歌曲海在后，按歌名+歌手去重
+                List<Song> merged = new ArrayList<>();
+                java.util.Set<String> seen = new java.util.HashSet<>();
+                for (Song s : mainList) {
+                    String k = dedupKey(s);
+                    if (seen.add(k)) merged.add(s);
+                }
+                if (gqhList != null) {
+                    for (Song s : gqhList) {
+                        String k = dedupKey(s);
+                        if (seen.add(k)) merged.add(s);
+                    }
+                }
+                if (merged.isEmpty()) {
+                    deliverList(cb, null, "两个音源都没搜到相关歌曲"); return;
+                }
+                // 4) 排序：歌名/歌手与关键词更匹配的排前面（如搜"晴天 周杰伦"→周杰伦版在前）
+                sortByRelevance(merged, q);
+                deliverList(cb, merged, null);
+            } catch (Throwable e) {
+                Log.e(TAG, "search failed", e);
+                deliverList(cb, null, "搜索失败：" + e.getMessage());
+            }
+        });
+    }
+
+    /** 去重键：歌名+歌手（小写去空格） */
+    private static String dedupKey(Song s) {
+        String t = s.title == null ? "" : s.title.toLowerCase().replaceAll("\\s", "");
+        String a = s.artist == null ? "" : s.artist.toLowerCase().replaceAll("\\s", "");
+        return t + "|" + a;
+    }
+
+    /** 相关性排序：关键词里出现的歌手/歌名匹配度高的排前；同分保持原顺序（主站优先） */
+    private static void sortByRelevance(List<Song> list, String keyword) {
+        final String kw = keyword.toLowerCase().trim();
+        final String[] parts = kw.split("\\s+");
+        java.util.Collections.sort(list, (a, b) -> {
+            int sa = relevance(a, parts), sb = relevance(b, parts);
+            return Integer.compare(sb, sa); // 降序，高分在前
+        });
+    }
+
+    /** 匹配分：歌名包含关键词 +2，歌手包含关键词/关键词含歌手 +3，完全相等额外 +2 */
+    public static int relevance(Song s, String[] parts) {
+        int score = 0;
+        String t = s.title == null ? "" : s.title.toLowerCase();
+        String a = s.artist == null ? "" : s.artist.toLowerCase();
+        for (String p : parts) {
+            if (p.isEmpty()) continue;
+            if (t.equals(p)) score += 4;
+            else if (t.contains(p)) score += 2;
+            if (a.contains(p)) score += 3;
+            else if (p.contains(a) && a.length() >= 2) score += 3;
+        }
+        return score;
+    }
+
+    private static List<Song> parseSearchArray(JSONArray arr) {
+        List<Song> list = new ArrayList<>();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o == null) continue;
+            JSONArray ar = o.optJSONArray("artist");
+            String artist = (ar != null && ar.length() > 0)
+                    ? joinArray(ar) : o.optString("artist", "未知歌手");
+            String name = o.optString("name", "未知歌曲");
+            String id = o.optString("id", "");
+            list.add(Song.online(id, name, artist, o.optString("album", "未知专辑"),
+                    o.optString("pic_id", ""), o.optString("url_id", id),
+                    o.optString("lyric_id", id), o.optString("source", "netease"),
+                    o.optString("sign", ""), o.optString("quark_ref", "")));
+        }
+        return list;
+    }
+
+    /** 播放直链有时效，每次播放前都要重新取。按音源分流，主站失败可用备用音源兜底 */
+    public static void resolveUrl(final Song s, final StringCallback cb) {
+        if (isNetease(s)) { NeteaseApi.resolveUrl(s, cb); return; }
+        if (isBackup(s)) { GequhaiApi.resolveUrl(s, cb); return; }
+        POOL.execute(() -> {
+            try {
+                String body = "types=url&id=" + enc(nullToEmpty(s.urlId))
+                        + "&source=" + enc(nullToEmpty(s.source))
+                        + "&sign=" + enc(nullToEmpty(s.sign));
+                String resp = post(body);
+                String url = extractUrl(resp);
+                if (url != null) { deliverString(cb, url, null); return; }
+                // 主站直链失效 —— 用歌名去备用音源兜底重搜
+                fallbackResolve(s, cb, 0);
+            } catch (Throwable e) {
+                Log.e(TAG, "resolveUrl failed", e);
+                fallbackResolve(s, cb, 0);
+            }
+        });
+    }
+
+    /** 强制走备用音源解析直链（在线歌主站直链播放失败时调用） */
+    public static void resolveUrlFromBackup(final Song s, final StringCallback cb) {
+        fallbackResolve(s, cb, 0);
+    }
+
+    /** 备用音源兜底：按歌名(去括号)搜索，取第一条后解析目标字段 */
+    private static void fallbackResolve(final Song s, final StringCallback cb, final int kind) {
+        String q = cleanQuery(s);
+        if (q == null || q.isEmpty()) {
+            deliverFallback(cb, kind, "播放地址失效"); return;
+        }
+        GequhaiApi.search(q, (list, err) -> {
+            if (list == null || list.isEmpty()) {
+                deliverFallback(cb, kind, "播放地址失效"); return;
+            }
+            Song hit = pickBest(list, s);
+            if (kind == 1) GequhaiApi.resolvePic(hit, cb);
+            else GequhaiApi.resolveUrl(hit, cb);
+        });
+    }
+
+    /** 歌名去副标题括号，提升备用音源命中率 */
+    private static String cleanQuery(Song s) {
+        if (s == null || s.title == null) return null;
+        String t = s.title.replaceAll("[（(].*?[)）]", "").trim();
+        return t.isEmpty() ? s.title.trim() : t;
+    }
+
+    /** 从候选里挑歌名+歌手最接近的（歌名去括号相等且歌手匹配优先） */
+    private static Song pickBest(List<Song> list, Song origin) {
+        String want = cleanQuery(origin);
+        String wantArtist = normalArtist(origin == null ? null : origin.artist);
+        // 第一轮：歌名相等 且 歌手匹配
+        if (!wantArtist.isEmpty()) {
+            for (Song c : list) {
+                String t = cleanTitle(c);
+                if (t.equals(want) && normalArtist(c.artist).contains(wantArtist)) return c;
+            }
+        }
+        // 第二轮：歌名相等
+        for (Song c : list) {
+            if (cleanTitle(c).equals(want)) return c;
+        }
+        return list.get(0);
+    }
+
+    private static String cleanTitle(Song c) {
+        String t = c == null || c.title == null ? "" : c.title;
+        return t.replaceAll("[（(].*?[)）]", "").replaceAll("\\[[^]]*\\]", "").trim();
+    }
+
+    /** 歌手名归一化：去 "G.E.M." 这类前缀点号、空格，便于包含匹配 */
+    private static String normalArtist(String a) {
+        if (a == null) return "";
+        return a.replace(".", "").replace(" ", "").toLowerCase();
+    }
+
+    private static void deliverFallback(StringCallback cb, int kind, String err) {
+        deliverString(cb, null, kind == 1 ? "无封面" : err);
+    }
+
+    private static boolean isBackup(Song s) {
+        return s != null && s.provider == Song.PROVIDER_GEQUHAI;
+    }
+
+    private static boolean isNetease(Song s) {
+        return s != null && s.provider == Song.PROVIDER_NETEASE;
+    }
+
+    /** 网易云无损搜索入口（GD 镜像 FLAC 优先），失败回落到普通在线搜索 */
+    public static void searchNetease(final String keyword, final ListCallback cb) {
+        NeteaseApi.search(keyword, (list, err) -> {
+            if (list != null && !list.isEmpty()) { deliverList(cb, list, null); return; }
+            // 网易云没搜到 → 回落到普通在线搜索（主站 + 歌曲海）
+            search(keyword, cb);
+        });
+    }
+
+    public static void resolvePic(final Song s, final StringCallback cb) {
+        if (isNetease(s)) { NeteaseApi.resolvePic(s, cb); return; }
+        if (isBackup(s)) { GequhaiApi.resolvePic(s, cb); return; }
+        POOL.execute(() -> {
+            try {
+                if (s.picId == null || s.picId.isEmpty()) {
+                    fallbackResolve(s, cb, 1); return;
+                }
+                // 关键：封面接口验签需要 song=<歌曲原始id>，缺失会返回"签名错误"。
+                // 必须用 songId 字符串（腾讯/酷狗ID含字母，parseLong 后是 0 会验签失败）。
+                String songId = (s.songId != null && !s.songId.isEmpty())
+                        ? s.songId : String.valueOf(s.id);
+                String body = "types=pic&id=" + enc(s.picId)
+                        + "&source=" + enc(nullToEmpty(s.source))
+                        + "&song=" + enc(songId)
+                        + "&sign=" + enc(nullToEmpty(s.sign));
+                String resp = post(body);
+                String url = extractUrl(resp);
+                if (url != null) deliverString(cb, url, null);
+                else fallbackResolve(s, cb, 1);
+            } catch (Throwable e) {
+                fallbackResolve(s, cb, 1);
+            }
+        });
+    }
+
+    public static void resolveLyric(final Song s, final LyricCallback cb) {
+        if (isNetease(s)) { NeteaseApi.resolveLyric(s, cb); return; }
+        if (isBackup(s)) { GequhaiApi.resolveLyric(s, cb); return; }
+        POOL.execute(() -> {
+            try {
+                String body = "types=lyric&id=" + enc(nullToEmpty(s.lyricId))
+                        + "&source=" + enc(nullToEmpty(s.source))
+                        + "&sign=" + enc(nullToEmpty(s.sign));
+                String resp = post(body);
+                if (resp == null) { fallbackLyric(s, cb); return; }
+                JSONObject o = new JSONObject(resp);
+                String raw = o.optString("lyric", "");
+                if (raw.isEmpty() || raw.contains("签名错误")) {
+                    fallbackLyric(s, cb); return;
+                }
+                Lrc lrc = Lrc.parse(raw);
+                String tl = o.optString("tlyric", "");
+                if (!tl.isEmpty() && !tl.contains("签名错误")) lrc.mergeTranslation(tl);
+                deliverLyric(cb, lrc.isEmpty() ? null : lrc, null);
+            } catch (Throwable e) {
+                Log.e(TAG, "resolveLyric failed", e);
+                fallbackLyric(s, cb);
+            }
+        });
+    }
+
+    /**
+     * 查夸克网盘高音质分享链接（主站 /quark-music.php 的 lookup）。
+     * 返回 pan.quark.cn/s/xxx 分享页地址；未收录或失效时回调 error。
+     */
+    public static void lookupQuark(final Song s, final StringCallback cb) {
+        POOL.execute(() -> {
+            try {
+                if (s == null) { deliverString(cb, null, "没有歌曲"); return; }
+                String name = cleanQuery(s);
+                String artist = s.artist == null ? "" : s.artist.trim();
+                if (name == null || name.isEmpty() || artist.isEmpty()) {
+                    deliverString(cb, null, "缺少歌名或歌手，无法查询网盘"); return;
+                }
+                String url = "https://www.yinyueku.cn/quark-music.php?action=lookup"
+                        + "&name=" + enc(name) + "&artist=" + enc(artist);
+                String resp = get(url);
+                if (resp == null) { deliverString(cb, null, "网盘查询失败"); return; }
+                JSONObject o = new JSONObject(resp.trim());
+                JSONObject song = o.optJSONObject("song");
+                String share = song == null ? "" : song.optString("share_url", "");
+                boolean found = o.optBoolean("found", false)
+                        && "ready".equalsIgnoreCase(song == null ? "" : song.optString("status", ""));
+                if (found && share.startsWith("https://pan.quark.cn/s/")) {
+                    deliverString(cb, share, null);
+                } else {
+                    deliverString(cb, null, "夸克网盘暂时没有收录这首");
+                }
+            } catch (Throwable e) {
+                Log.e(TAG, "lookupQuark failed", e);
+                deliverString(cb, null, "网盘查询失败");
+            }
+        });
+    }
+
+    /** 简单的 GET 请求（夸克查询接口用） */
+    private static String get(String url) throws Exception {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(10000);
+            conn.setRequestProperty("User-Agent",
+                    "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36");
+            conn.setRequestProperty("Referer", "https://www.yinyueku.cn/");
+            conn.setRequestProperty("Accept", "application/json");
+            if (conn.getResponseCode() != 200) return null;
+            BufferedReader br = new BufferedReader(
+                    new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(); String line;
+            while ((line = br.readLine()) != null) sb.append(line);
+            br.close();
+            return sb.toString();
+        } finally { if (conn != null) conn.disconnect(); }
+    }
+
+    /** 歌词兜底：备用音源搜歌再取歌词 */
+    private static void fallbackLyric(final Song s, final LyricCallback cb) {
+        String q = cleanQuery(s);
+        if (q == null || q.isEmpty()) { deliverLyric(cb, null, "暂无歌词"); return; }
+        GequhaiApi.search(q, (list, err) -> {
+            if (list == null || list.isEmpty()) { deliverLyric(cb, null, "暂无歌词"); return; }
+            GequhaiApi.resolveLyric(pickBest(list, s), cb);
+        });
+    }
+
+    private static List<Song> parseSongs(JSONArray arr) {
+        List<Song> list = new ArrayList<>();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o == null) continue;
+            JSONArray ar = o.optJSONArray("artist");
+            String artist = (ar != null && ar.length() > 0)
+                    ? joinArray(ar) : o.optString("artist", "未知歌手");
+            String name = o.optString("name", "未知歌曲");
+            String id = o.optString("id", "");
+            list.add(Song.online(id, name, artist, o.optString("album", "未知专辑"),
+                    o.optString("pic_id", ""), o.optString("url_id", id),
+                    o.optString("lyric_id", id), o.optString("source", "netease"),
+                    o.optString("sign", ""), o.optString("quark_ref", "")));
+        }
+        return list;
+    }
+
+    private static String extractUrl(String resp) {
+        try {
+            if (resp == null) return null;
+            JSONObject o = new JSONObject(resp.trim());
+            String u = o.optString("url", "");
+            return u.startsWith("http") ? u : null;
+        } catch (Throwable e) { return null; }
+    }
+
+    private static String joinArray(JSONArray ar) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < ar.length(); i++) {
+            if (i > 0) sb.append(" / ");
+            sb.append(ar.optString(i));
+        }
+        return sb.toString();
+    }
+
+    private static String nullToEmpty(String s) { return s == null ? "" : s; }
+
+    private static String enc(String s) throws Exception {
+        return URLEncoder.encode(s == null ? "" : s, "UTF-8");
+    }
+
+    private static String post(String body) throws Exception {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(API);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(10000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("User-Agent",
+                    "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36");
+            conn.setRequestProperty("Referer", "https://www.yinyueku.cn/");
+            conn.setRequestProperty("Origin", "https://www.yinyueku.cn");
+            conn.setRequestProperty("X-Requested-With", "XMLHttpRequest");
+            conn.setRequestProperty("Accept", "application/json, text/plain, */*");
+            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
+            byte[] data = body.getBytes(StandardCharsets.UTF_8);
+            OutputStream os = conn.getOutputStream();
+            os.write(data); os.flush(); os.close();
+            if (conn.getResponseCode() != 200) return null;
+            BufferedReader br = new BufferedReader(
+                    new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(); String line;
+            while ((line = br.readLine()) != null) sb.append(line);
+            br.close();
+            return sb.toString();
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static void deliverList(ListCallback cb, List<Song> l, String err) {
+        MAIN.post(() -> { if (cb != null) cb.onResult(l, err); });
+    }
+    private static void deliverString(StringCallback cb, String v, String err) {
+        MAIN.post(() -> { if (cb != null) cb.onResult(v, err); });
+    }
+    private static void deliverLyric(LyricCallback cb, Lrc l, String err) {
+        MAIN.post(() -> { if (cb != null) cb.onResult(l, err); });
+    }
+}

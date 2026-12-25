@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- 云朵 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M17.5,19 H6.5 C4,19 2,17 2,14.5 C2,12.2 3.8,10.3 6,10 C6.5,7.2 8.9,5 11.9,5 C15.2,5 17.8,7.6 17.8,10.9 C17.8,11.1 17.8,11.3 17.8,11.5 C17.8,11.5 17.8,11.5 17.8,11.5 C19.7,11.8 21.2,13.5 21.2,15.5 C21.2,17.5 19.6,19 17.5,19 Z" />
+    <!-- 云中向下箭头（云盘下载） -->
+    <path
+        android:fillColor="#FF31C27C"
+        android:pathData="M11,11.5 L13.5,11.5 L13.5,15.5 L15.8,13.2 L17,14.4 L12.25,19.15 L7.5,14.4 L8.7,13.2 L11,15.5 Z" />
+</vector>

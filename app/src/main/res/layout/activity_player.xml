@@ -1,0 +1,453 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:background="@drawable/bg_site">
+
+    <!-- 顶部 3 个入口：播放列表 / 歌单列表 / 搜索（本地音乐与喜爱已并入播放列表页；正在播放移到底部封面） -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="46dp"
+        android:orientation="horizontal"
+        android:background="#33000000"
+        android:gravity="center_vertical">
+        <TextView
+            android:id="@+id/btnList"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:gravity="center"
+            android:text="播放列表"
+            android:textColor="#FFFFFF"
+            android:textSize="14sp" />
+        <TextView
+            android:id="@+id/btnCategory"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:gravity="center"
+            android:text="歌单列表"
+            android:textColor="#FFFFFF"
+            android:textSize="14sp" />
+        <ImageView
+            android:id="@+id/btnSearch"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_tab_search"
+            android:padding="10dp"
+            android:contentDescription="歌曲搜索" />
+    </LinearLayout>
+
+    <!-- 内容区 -->
+    <FrameLayout
+        android:id="@+id/contentArea"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1">
+
+        <!-- 正在播放页：去掉旋转大封面，歌词占满（由底部封面点击进入） -->
+        <LinearLayout
+            android:id="@+id/pagePlaying"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:orientation="vertical"
+            android:visibility="gone">
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:padding="10dp"
+                android:gravity="end|center_vertical">
+                <ImageView
+                    android:id="@+id/btnMore"
+                    android:layout_width="32dp"
+                    android:layout_height="32dp"
+                    android:src="@drawable/ic_more"
+                    android:contentDescription="更多"
+                    android:padding="4dp" />
+            </LinearLayout>
+            <!-- 我的喜爱 + 下载缓存 -->
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center_horizontal"
+                android:layout_marginTop="2dp"
+                android:orientation="horizontal"
+                android:gravity="center_vertical">
+                <TextView
+                    android:id="@+id/btnFavorite"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="♡ 我的喜爱"
+                    android:textColor="#FFFFFF"
+                    android:textSize="15sp"
+                    android:background="#33FFFFFF"
+                    android:paddingStart="16dp"
+                    android:paddingEnd="16dp"
+                    android:paddingTop="6dp"
+                    android:paddingBottom="6dp" />
+                <ImageView
+                    android:id="@+id/btnDownload"
+                    android:layout_width="42dp"
+                    android:layout_height="38dp"
+                    android:layout_marginStart="12dp"
+                    android:src="@drawable/ic_download"
+                    android:scaleType="centerInside"
+                    android:background="#33FFFFFF"
+                    android:contentDescription="下载到本地" />
+            </LinearLayout>
+                        <!-- 黑胶唱片封面：可点击切换显示/隐藏，播放时旋转 -->
+            <com.example.musicplayer.VinylView
+                android:id="@+id/vinylView"
+                android:layout_width="132dp"
+                android:layout_height="132dp"
+                android:layout_gravity="center_horizontal"
+                android:layout_marginTop="8dp"
+                android:visibility="gone" />
+<TextView
+                android:id="@+id/tvTitle"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:gravity="center"
+                android:text="未选择歌曲"
+                android:textColor="#FFFFFF"
+                android:textSize="19sp"
+                android:textStyle="bold"
+                android:maxLines="1"
+                android:ellipsize="end" />
+            <TextView
+                android:id="@+id/tvArtist"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:gravity="center"
+                android:text=""
+                android:textColor="#CCFFFFFF"
+                android:textSize="13sp"
+                android:maxLines="1"
+                android:ellipsize="end" />
+            <!-- 歌词工具行：状态 + 手动匹配 -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:paddingStart="16dp"
+                android:paddingEnd="12dp"
+                android:paddingTop="6dp"
+                android:paddingBottom="2dp">
+                <TextView
+                    android:id="@+id/lyricStatus"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text=""
+                    android:textColor="#AAFFFFFF"
+                    android:textSize="12sp"
+                    android:maxLines="1"
+                    android:ellipsize="end" />
+                <TextView
+                    android:id="@+id/btnMatch"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="歌词不准？手动匹配"
+                    android:textColor="#FFFFFF"
+                    android:textSize="12sp"
+                    android:background="#33FFFFFF"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp"
+                    android:paddingTop="5dp"
+                    android:paddingBottom="5dp" />
+            </LinearLayout>
+            <!-- 歌词区：占满剩余空间 -->
+            <FrameLayout
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1">
+                <TextView
+                    android:id="@+id/lyricView"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:gravity="top|center_horizontal"
+                    android:text="点底部封面进入播放页\n选歌后歌词会自动匹配显示"
+                    android:textColor="#CCFFFFFF"
+                    android:textSize="16sp"
+                    android:lineSpacingExtra="8dp"
+                    android:padding="20dp" />
+            </FrameLayout>
+        </LinearLayout>
+
+        <!-- 播放列表页：顶部有"本地音乐 / 我的喜爱"入口，下面显示正在播放的队列 -->
+        <LinearLayout
+            android:id="@+id/pageList"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:orientation="vertical"
+            android:visibility="gone">
+            <!-- 本地音乐 / 我的喜爱 入口（从歌单列表页移过来） -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:paddingStart="10dp"
+                android:paddingEnd="10dp"
+                android:paddingTop="8dp">
+                <TextView
+                    android:id="@+id/btnLocalMusic"
+                    android:layout_width="0dp"
+                    android:layout_height="40dp"
+                    android:layout_weight="1"
+                    android:gravity="center"
+                    android:text="📁  本地音乐"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp"
+                    android:textStyle="bold"
+                    android:background="#33FFFFFF" />
+                <TextView
+                    android:id="@+id/btnFavorites"
+                    android:layout_width="0dp"
+                    android:layout_height="40dp"
+                    android:layout_weight="1"
+                    android:layout_marginStart="10dp"
+                    android:gravity="center"
+                    android:text="❤  我的喜爱"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp"
+                    android:textStyle="bold"
+                    android:background="#33FFFFFF" />
+            </LinearLayout>
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="40dp"
+                android:orientation="horizontal"
+                android:background="#22000000"
+                android:gravity="center_vertical"
+                android:paddingStart="14dp"
+                android:paddingEnd="10dp">
+                <TextView
+                    android:id="@+id/tvListName"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="当前歌单 ▸ 本地音乐"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp"
+                    android:textStyle="bold"
+                    android:maxLines="1"
+                    android:ellipsize="end" />
+                <TextView
+                    android:id="@+id/btnRescan"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="⟳ 重新扫描"
+                    android:textColor="#FFFFFF"
+                    android:textSize="13sp"
+                    android:padding="8dp" />
+                <TextView
+                    android:id="@+id/btnPlayAll"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="▶ 播放全部"
+                    android:textColor="#FFFFFF"
+                    android:textSize="13sp"
+                    android:padding="8dp" />
+            </LinearLayout>
+            <ListView
+                android:id="@+id/lvSongs"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:divider="#18FFFFFF"
+                android:dividerHeight="1dp"
+                android:cacheColorHint="@android:color/transparent"
+                android:listSelector="#22FFFFFF"
+                android:scrollbars="none" />
+        </LinearLayout>
+
+        <!-- 歌单列表页：只显示在线歌单 -->
+        <LinearLayout
+            android:id="@+id/pageSheets"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:orientation="vertical"
+            android:visibility="gone">
+            <ListView
+                android:id="@+id/lvSheets"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:divider="#18FFFFFF"
+                android:dividerHeight="1dp"
+                android:cacheColorHint="@android:color/transparent"
+                android:listSelector="#22FFFFFF"
+                android:scrollbars="none" />
+        </LinearLayout>
+
+        <!-- 歌曲搜索页 -->
+        <LinearLayout
+            android:id="@+id/pageSearch"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:orientation="vertical"
+            android:visibility="gone">
+            <EditText
+                android:id="@+id/etSearch"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:layout_margin="10dp"
+                android:background="#22FFFFFF"
+                android:hint="输入歌名或歌手"
+                android:paddingStart="12dp"
+                android:textColor="#FFFFFF"
+                android:textColorHint="#CCFFFFFF"
+                android:singleLine="true"
+                android:textSize="14sp" />
+            <!-- 搜索历史 -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:paddingStart="10dp"
+                android:paddingEnd="10dp">
+                <HorizontalScrollView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:scrollbars="none">
+                    <LinearLayout
+                        android:id="@+id/historyRow"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:orientation="horizontal" />
+                </HorizontalScrollView>
+                <TextView
+                    android:id="@+id/btnClearHistory"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="清除"
+                    android:textColor="#AAFFFFFF"
+                    android:textSize="12sp"
+                    android:padding="8dp" />
+            </LinearLayout>
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:paddingStart="10dp"
+                android:paddingEnd="10dp">
+                <Button
+                    android:id="@+id/btnSearchLocal"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_weight="1"
+                    android:text="搜本地"
+                    android:textSize="13sp"
+                    android:background="#33FFFFFF"
+                    android:textColor="#FFFFFF" />
+                <Button
+                    android:id="@+id/btnSearchOnline"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_weight="1"
+                    android:layout_marginStart="6dp"
+                    android:text="搜在线"
+                    android:textSize="13sp"
+                    android:background="#33FFFFFF"
+                    android:textColor="#FFFFFF" />
+                <Button
+                    android:id="@+id/btnSearchLossless"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_weight="1"
+                    android:layout_marginStart="6dp"
+                    android:text="搜网易云"
+                    android:textSize="13sp"
+                    android:background="#33FFFFFF"
+                    android:textColor="#FFFFFF" />
+            </LinearLayout>
+            <ListView
+                android:id="@+id/lvSearch"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:layout_marginTop="8dp"
+                android:divider="#18FFFFFF"
+                android:dividerHeight="1dp"
+                android:cacheColorHint="@android:color/transparent"
+                android:listSelector="#22FFFFFF"
+                android:scrollbars="none" />
+        </LinearLayout>
+    </FrameLayout>
+
+    <!-- 底部播控：封面缩略图（点击进正在播放页）+ 进度 + 控制 -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:background="#22000000"
+        android:paddingStart="14dp"
+        android:paddingEnd="14dp"
+        android:paddingTop="8dp"
+        android:paddingBottom="8dp">
+        <!-- 封面 + 当前歌名：封面即"正在播放"入口 -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+            <ImageView
+                android:id="@+id/cover"
+                android:layout_width="46dp"
+                android:layout_height="46dp"
+                android:scaleType="centerCrop"
+                android:src="@drawable/cover_placeholder"
+                android:contentDescription="正在播放" />
+            <TextView
+                android:id="@+id/miniSong"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:layout_marginStart="10dp"
+                android:text="未选择歌曲"
+                android:textColor="#FFFFFF"
+                android:textSize="14sp"
+                android:textStyle="bold"
+                android:maxLines="1"
+                android:ellipsize="end" />
+            <TextView
+                android:id="@+id/miniHint"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:text="点封面看歌词 ›"
+                android:textColor="#AAFFFFFF"
+                android:textSize="11sp" />
+        </LinearLayout>
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_vertical"
+            android:layout_marginTop="4dp">
+            <TextView android:id="@+id/tvCur" android:layout_width="42dp" android:layout_height="wrap_content" android:text="0:00" android:textColor="#FFFFFF" android:textSize="12sp" />
+            <SeekBar android:id="@+id/seekBar" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" />
+            <TextView android:id="@+id/tvDur" android:layout_width="42dp" android:layout_height="wrap_content" android:text="0:00" android:textColor="#FFFFFF" android:textSize="12sp" android:gravity="end" />
+        </LinearLayout>
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center"
+            android:layout_marginTop="2dp">
+            <Button android:id="@+id/btnPrev" android:layout_width="0dp" android:layout_weight="1" android:layout_height="46dp" android:text="⏮" android:textSize="24sp" android:background="@null" android:textColor="#FFFFFF" />
+            <Button android:id="@+id/btnPlay" android:layout_width="0dp" android:layout_weight="1" android:layout_height="46dp" android:text="▶" android:textSize="28sp" android:background="@null" android:textColor="#FFFFFF" />
+            <Button android:id="@+id/btnNext" android:layout_width="0dp" android:layout_weight="1" android:layout_height="46dp" android:text="⏭" android:textSize="24sp" android:background="@null" android:textColor="#FFFFFF" />
+            <ImageView android:id="@+id/btnOrder" android:layout_width="0dp" android:layout_weight="1" android:layout_height="46dp" android:src="@drawable/ic_order_seq" android:scaleType="centerInside" android:padding="8dp" android:background="@null" android:contentDescription="播放模式" />
+        </LinearLayout>
+    </LinearLayout>
+</LinearLayout>

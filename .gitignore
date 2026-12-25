@@ -1,0 +1,11 @@
+# 构建产物与本机配置
+.gradle/
+build/
+app/build/
+*.apk
+*.idsig
+local.properties
+captures/
+*.iml
+.idea/
+*.log

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 液态玻璃底：冷蓝紫到青绿的柔和渐变 -->
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="135"
+                android:startColor="#FF7C9BFF"
+                android:centerColor="#FFA67BD8"
+                android:endColor="#FF67E8D0"
+                android:type="linear" />
+        </shape>
+    </item>
+    <!-- 玻璃柔光：左上角一抹高光 -->
+    <item android:top="6dp" android:left="6dp">
+        <shape android:shape="oval">
+            <size android:width="72dp" android:height="72dp" />
+            <gradient
+                android:angle="315"
+                android:startColor="#55FFFFFF"
+                android:endColor="#00FFFFFF"
+                android:type="linear" />
+        </shape>
+    </item>
+</layer-list>
