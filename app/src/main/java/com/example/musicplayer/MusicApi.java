@@ -113,23 +113,33 @@ public class MusicApi {
                     deliverList(cb, null, "请输入关键词"); return;
                 }
                 String q = keyword.trim();
-                // 1) 主站
-                List<Song> mainList = new ArrayList<>();
-                try {
-                    String body = "types=search&search_meta=1&count=20&pages=1&name=" + enc(q);
-                    String resp = post(body);
-                    if (resp != null) {
-                        String trimmed = resp.trim();
-                        JSONArray arr = trimmed.startsWith("[")
-                                ? new JSONArray(trimmed)
-                                : new JSONObject(trimmed).optJSONArray("items");
-                        if (arr != null) mainList = parseSearchArray(arr);
-                    }
-                } catch (Throwable ignore) {}
-
-                // 2) 歌曲海（同步）
-                List<Song> gqhList = null;
-                try { gqhList = GequhaiApi.searchSync(q); } catch (Throwable ignore) {}
+                // 1) 主站 + 2) 歌曲海：并行请求，避免慢音源串行叠加等待
+                final java.util.concurrent.atomic.AtomicReference<List<Song>> mainRef =
+                        new java.util.concurrent.atomic.AtomicReference<>(new ArrayList<>());
+                final java.util.concurrent.atomic.AtomicReference<List<Song>> gqhRef =
+                        new java.util.concurrent.atomic.AtomicReference<>();
+                Thread tMain = new Thread(() -> {
+                    try {
+                        String body = "types=search&count=20&pages=1&name=" + enc(q);
+                        String resp = post(body);
+                        if (resp != null) {
+                            String trimmed = resp.trim();
+                            JSONArray arr = trimmed.startsWith("[")
+                                    ? new JSONArray(trimmed)
+                                    : new JSONObject(trimmed).optJSONArray("items");
+                            if (arr != null) mainRef.set(parseSearchArray(arr));
+                        }
+                    } catch (Throwable ignore) {}
+                }, "cv-search-main");
+                Thread tGqh = new Thread(() -> {
+                    try { gqhRef.set(GequhaiApi.searchSync(q)); } catch (Throwable ignore) {}
+                }, "cv-search-gqh");
+                tMain.start();
+                tGqh.start();
+                try { tMain.join(26000); } catch (InterruptedException ignore) {}
+                try { tGqh.join(26000); } catch (InterruptedException ignore) {}
+                List<Song> mainList = mainRef.get();
+                List<Song> gqhList = gqhRef.get();
 
                 // 3) 合并：主站在前，歌曲海在后，按歌名+歌手去重
                 List<Song> merged = new ArrayList<>();
@@ -399,7 +409,7 @@ public class MusicApi {
             conn = (HttpURLConnection) new URL(url).openConnection();
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(10000);
-            conn.setReadTimeout(10000);
+            conn.setReadTimeout(25000);
             conn.setRequestProperty("User-Agent",
                     "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36");
             conn.setRequestProperty("Referer", "https://www.yinyueku.cn/");
@@ -473,7 +483,7 @@ public class MusicApi {
             conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("POST");
             conn.setConnectTimeout(10000);
-            conn.setReadTimeout(10000);
+            conn.setReadTimeout(25000);
             conn.setDoOutput(true);
             conn.setRequestProperty("User-Agent",
                     "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36");
