@@ -335,11 +335,14 @@ public class MusicApi {
             case ROUTE_OFFICIAL:
                 POOL.execute(() -> {
                     String u = resolveFastNetease(s, null);
-                    deliverString(cb, u, u == null ? "官方 320K 不可用，试试其它线路" : null);
+                    deliverString(cb, u, u == null ? "官方只有试听或不可用，试试其它线路" : null);
                 });
                 break;
             case ROUTE_LOSSLESS:
-                NeteaseApi.resolveUrl(s, cb);
+                NeteaseApi.resolveUrl(s, (url, err) -> {
+                    if (url != null && isPreviewClip(url, s)) resolveMainFull(s, cb, url);
+                    else deliverString(cb, url, err);
+                });
                 break;
             case ROUTE_MAIN:
                 resolveUrlInternal(s, cb, false, false);
@@ -362,7 +365,16 @@ public class MusicApi {
 
     private static void resolveUrlInternal(final Song s, final StringCallback cb,
                                            final boolean allowFast, final boolean useCache) {
-        if (isNetease(s)) { NeteaseApi.resolveUrl(s, cb); return; }
+        if (isNetease(s)) {
+            // 网易云未登录大量返回 30/45 秒试听（128K、481~720KB），必须过最终拦截，
+            // 命中试听时改走主站完整源（实测同一首歌主站给 8~11MB 完整版）
+            NeteaseApi.resolveUrl(s, (url, err) -> {
+                if (url != null && isPreviewClip(url, s)) {
+                    resolveMainFull(s, cb, url);
+                } else deliverString(cb, url, err);
+            });
+            return;
+        }
         if (isBackup(s)) { GequhaiApi.resolveUrl(s, (url, err) -> {
             if (url != null && isPreviewClip(url, s)) {
                 upgradeFromPreview(s, cb, url);
@@ -451,9 +463,8 @@ public class MusicApi {
                 try { total = Long.parseLong(conn.getHeaderField("Content-Length")); } catch (Throwable ignore) {}
             }
             if (total <= 0) return false;
-            // 已知时长且明显是短音频（<120s）时不拦截；未知时长按 1.2MB 阈值判断
-            long dur = song == null ? 0 : song.duration;
-            if (dur > 0 && dur < 120000L) return false;
+            // 不做「短时长豁免」：网易云未登录试听常被标成 dt=30s/45s，
+            // 豁免会把试听直接放行。在线歌按真实大小 <1.2MB 一律判试听。
             boolean preview = total < 1_200_000L;
             PREVIEW_CACHE.put(url, preview);
             return preview;
@@ -465,6 +476,7 @@ public class MusicApi {
     }
 
     /** 试听片段/主站失效时升级到网易云无损源，仍失败再用歌曲海兜底 */
+    /** 试听片段/主站失效时先换源；网易云若仍给试听，优先改走主站完整版 */
     private static void upgradeFromPreview(final Song s, final StringCallback cb, final String fallbackUrl) {
         final String numericId = (s != null && s.songId != null) ? s.songId : "";
         boolean canUseNetease = "netease".equalsIgnoreCase(nullToEmpty(s == null ? null : s.source))
@@ -472,14 +484,70 @@ public class MusicApi {
         if (canUseNetease) {
             NeteaseApi.resolveUrl(s, (url, err) -> {
                 if (url != null && !isPreviewClip(url, s)) { deliverString(cb, url, null); return; }
-                if (fallbackUrl != null) { deliverString(cb, fallbackUrl, null); return; }
-                fallbackResolve(s, cb, 0);
+                resolveMainFull(s, cb, fallbackUrl);
             });
-        } else if (fallbackUrl != null) {
-            deliverString(cb, fallbackUrl, null);
         } else {
-            fallbackResolve(s, cb, 0);
+            resolveMainFull(s, cb, fallbackUrl);
         }
+    }
+
+    /** 主站完整源（实测同一首歌主站给 8~11MB 完整版，网易云未登录常给 30/45 秒试听） */
+    private static void resolveMainFull(final Song s, final StringCallback cb, final String fallbackUrl) {
+        POOL.execute(() -> {
+            try {
+                String body = "types=url&id=" + enc(nullToEmpty(s.urlId))
+                        + "&source=" + enc(nullToEmpty(s.source))
+                        + "&sign=" + enc(nullToEmpty(s.sign));
+                String url = extractUrl(post(body));
+                if (url != null && !isPreviewClip(url, s)) {
+                    String ck = urlCacheKey(s);
+                    if (ck != null) URL_CACHE.put(ck, new CachedUrl(url, System.currentTimeMillis() + URL_TTL));
+                    deliverString(cb, url, null); return;
+                }
+                if (fallbackUrl != null && !isPreviewClip(fallbackUrl, s)) {
+                    deliverString(cb, fallbackUrl, null); return;
+                }
+                resolveByMainSearch(s, cb);
+            } catch (Throwable e) {
+                if (fallbackUrl != null && !isPreviewClip(fallbackUrl, s)) deliverString(cb, fallbackUrl, null);
+                else resolveByMainSearch(s, cb);
+            }
+        });
+    }
+
+    /** 终极兜底：按歌名搜主站拿到带 sign 的结果，再取完整版直链（网易云来源缺 sign 时特别有用） */
+    private static void resolveByMainSearch(final Song s, final StringCallback cb) {
+        POOL.execute(() -> {
+            try {
+                String q = cleanQuery(s);
+                if (q == null || q.isEmpty()) {
+                    deliverString(cb, null, "播放地址失效"); return;
+                }
+                String resp = post("types=search&count=10&pages=1&name=" + enc(q));
+                if (resp != null) {
+                    String trimmed = resp.trim();
+                    JSONArray arr = trimmed.startsWith("[")
+                            ? new JSONArray(trimmed)
+                            : new JSONObject(trimmed).optJSONArray("items");
+                    if (arr != null) {
+                        List<Song> hits = parseSearchArray(arr);
+                        Song best = pickBest(hits, s);
+                        String body = "types=url&id=" + enc(nullToEmpty(best.urlId))
+                                + "&source=" + enc(nullToEmpty(best.source))
+                                + "&sign=" + enc(nullToEmpty(best.sign));
+                        String u = extractUrl(post(body));
+                        if (u != null && !isPreviewClip(u, s)) {
+                            String ck = urlCacheKey(s);
+                            if (ck != null) URL_CACHE.put(ck, new CachedUrl(u, System.currentTimeMillis() + URL_TTL));
+                            deliverString(cb, u, null); return;
+                        }
+                    }
+                }
+                deliverString(cb, null, "该歌曲目前只有试听，暂无完整版音源");
+            } catch (Throwable e) {
+                deliverString(cb, null, "该歌曲目前只有试听，暂无完整版音源");
+            }
+        });
     }
 
     /** 强制走备用音源解析直链（在线歌主站直链播放失败时调用） */
@@ -495,11 +563,16 @@ public class MusicApi {
         }
         GequhaiApi.search(q, (list, err) -> {
             if (list == null || list.isEmpty()) {
-                deliverFallback(cb, kind, "播放地址失效"); return;
+                if (kind == 0) resolveByMainSearch(s, cb);
+                else deliverFallback(cb, kind, "播放地址失效");
+                return;
             }
             Song hit = pickBest(list, s);
             if (kind == 1) GequhaiApi.resolvePic(hit, cb);
-            else GequhaiApi.resolveUrl(hit, cb);
+            else GequhaiApi.resolveUrl(hit, (url, e) -> {
+                if (url != null && isPreviewClip(url, s)) resolveByMainSearch(s, cb);
+                else deliverString(cb, url, e);
+            });
         });
     }
 
