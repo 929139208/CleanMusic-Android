@@ -29,6 +29,11 @@ public class MusicApi {
     public interface ListCallback { void onResult(List<Song> songs, String error); }
     public interface StringCallback { void onResult(String value, String error); }
     public interface LyricCallback { void onResult(Lrc lrc, String error); }
+    /** 流式搜索：哪个音源先回就先给一批结果，最后 onDone 汇总 */
+    public interface StreamListCallback {
+        void onChunk(List<Song> chunk);
+        void onDone(String error);
+    }
 
     /** 歌单：neteaseId 非空时走网易云官方榜单详情（给失效榜单补歌） */
     public static class Playlist {
@@ -167,6 +172,58 @@ public class MusicApi {
         });
     }
 
+    /** 流式搜索：主站与歌曲海各自返回就立即回调一批，界面可边搜边显示 */
+    public static void searchStreaming(final String keyword, final StreamListCallback cb) {
+        POOL.execute(() -> {
+            if (keyword == null || keyword.trim().isEmpty()) {
+                MAIN.post(() -> cb.onDone("请输入关键词")); return;
+            }
+            final String q = keyword.trim();
+            final java.util.concurrent.atomic.AtomicInteger left =
+                    new java.util.concurrent.atomic.AtomicInteger(2);
+            final java.util.concurrent.atomic.AtomicInteger got =
+                    new java.util.concurrent.atomic.AtomicInteger(0);
+            java.util.concurrent.atomic.AtomicBoolean doneOnce =
+                    new java.util.concurrent.atomic.AtomicBoolean(false);
+            final java.util.concurrent.atomic.AtomicBoolean done = doneOnce;
+            Runnable finish = () -> {
+                if (left.decrementAndGet() == 0 && done.compareAndSet(false, true)) {
+                    MAIN.post(() -> cb.onDone(got.get() == 0 ? "两个音源都没搜到相关歌曲" : null));
+                }
+            };
+            Thread tMain = new Thread(() -> {
+                try {
+                    String body = "types=search&count=20&pages=1&name=" + enc(q);
+                    String resp = post(body);
+                    if (resp != null) {
+                        String trimmed = resp.trim();
+                        JSONArray arr = trimmed.startsWith("[")
+                                ? new JSONArray(trimmed)
+                                : new JSONObject(trimmed).optJSONArray("items");
+                        if (arr != null) {
+                            final List<Song> l = parseSearchArray(arr);
+                            got.addAndGet(l.size());
+                            if (!l.isEmpty()) MAIN.post(() -> cb.onChunk(l));
+                        }
+                    }
+                } catch (Throwable ignore) {}
+                finally { finish.run(); }
+            }, "cv-search-stream-main");
+            Thread tGqh = new Thread(() -> {
+                try {
+                    final List<Song> l = GequhaiApi.searchSync(q);
+                    if (l != null && !l.isEmpty()) {
+                        got.addAndGet(l.size());
+                        MAIN.post(() -> cb.onChunk(l));
+                    }
+                } catch (Throwable ignore) {}
+                finally { finish.run(); }
+            }, "cv-search-stream-gqh");
+            tMain.start();
+            tGqh.start();
+        });
+    }
+
     /** 去重键：歌名+歌手（小写去空格） */
     private static String dedupKey(Song s) {
         String t = s.title == null ? "" : s.title.toLowerCase().replaceAll("\\s", "");
@@ -252,8 +309,59 @@ public class MusicApi {
         });
     }
 
+    /** 单曲手动选音源线路（借鉴 AlgerMusicPlayer 的「音乐单独选择音源解析」） */
+    public static final int ROUTE_AUTO = 0;      // 自动：官方快通道 → 主站 → 无损 → 备用
+    public static final int ROUTE_OFFICIAL = 1;  // 网易云官方 320K（最快）
+    public static final int ROUTE_LOSSLESS = 2;  // 网易云无损 FLAC 优先
+    public static final int ROUTE_MAIN = 3;      // 聚合主站 yinyueku
+    public static final int ROUTE_BACKUP = 4;    // 歌曲海备用
+
+    public static String routeName(int route) {
+        switch (route) {
+            case ROUTE_OFFICIAL: return "网易云官方 320K";
+            case ROUTE_LOSSLESS: return "网易云无损优先";
+            case ROUTE_MAIN: return "聚合主站";
+            case ROUTE_BACKUP: return "歌曲海备用";
+            default: return "自动";
+        }
+    }
+
+    /** 指定线路解析（只对当前这一首生效，播完自动恢复自动线路） */
+    public static void resolveUrlWithRoute(final Song s, final int route, final StringCallback cb) {
+        if (s == null) { deliverString(cb, null, "没有歌曲"); return; }
+        if (route == ROUTE_AUTO) { resolveUrl(s, cb); return; }
+        invalidateUrl(s);
+        switch (route) {
+            case ROUTE_OFFICIAL:
+                POOL.execute(() -> {
+                    String u = resolveFastNetease(s, null);
+                    deliverString(cb, u, u == null ? "官方 320K 不可用，试试其它线路" : null);
+                });
+                break;
+            case ROUTE_LOSSLESS:
+                NeteaseApi.resolveUrl(s, cb);
+                break;
+            case ROUTE_MAIN:
+                resolveUrlInternal(s, cb, false, false);
+                break;
+            case ROUTE_BACKUP:
+                GequhaiApi.resolveUrl(s, (url, err) -> {
+                    if (url != null && isPreviewClip(url, s)) upgradeFromPreview(s, cb, url);
+                    else deliverString(cb, url, err);
+                });
+                break;
+            default:
+                resolveUrl(s, cb);
+        }
+    }
+
     /** 按音源分流，主站失败或给试听片段时自动换源；主站直链命中短缓存时秒回 */
     public static void resolveUrl(final Song s, final StringCallback cb) {
+        resolveUrlInternal(s, cb, true, true);
+    }
+
+    private static void resolveUrlInternal(final Song s, final StringCallback cb,
+                                           final boolean allowFast, final boolean useCache) {
         if (isNetease(s)) { NeteaseApi.resolveUrl(s, cb); return; }
         if (isBackup(s)) { GequhaiApi.resolveUrl(s, (url, err) -> {
             if (url != null && isPreviewClip(url, s)) {
@@ -261,19 +369,23 @@ public class MusicApi {
             } else deliverString(cb, url, err);
         }); return; }
         final String ck = urlCacheKey(s);
-        CachedUrl hit = ck == null ? null : URL_CACHE.get(ck);
-        if (hit != null && System.currentTimeMillis() < hit.expireAt) {
-            deliverString(cb, hit.url, null);
-            return;
+        if (useCache) {
+            CachedUrl hit = ck == null ? null : URL_CACHE.get(ck);
+            if (hit != null && System.currentTimeMillis() < hit.expireAt) {
+                deliverString(cb, hit.url, null);
+                return;
+            }
+            if (hit != null) URL_CACHE.remove(ck);
         }
-        if (hit != null) URL_CACHE.remove(ck);
         POOL.execute(() -> {
             try {
                 // 快速通道：网易云数字 ID 直接取官方 exhigh 320K（实测 0.1~0.2s，
                 // 响应自带 size 可判试听）；主站 types=url 实测 3~4s，仅作兜底。
-                String fast = resolveFastNetease(s, ck);
-                if (fast != null) {
-                    deliverString(cb, fast, null); return;
+                if (allowFast) {
+                    String fast = resolveFastNetease(s, ck);
+                    if (fast != null) {
+                        deliverString(cb, fast, null); return;
+                    }
                 }
                 String body = "types=url&id=" + enc(nullToEmpty(s.urlId))
                         + "&source=" + enc(nullToEmpty(s.source))
