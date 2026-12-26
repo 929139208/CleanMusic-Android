@@ -191,6 +191,7 @@ public class PlaybackService extends Service {
                 sourceRetryKeys.add(s.cacheKey());
                 final int token = ++playToken;
                 final Song target = s;
+                MusicApi.invalidateUrl(s);
                 s.streamUrl = null;
                 status("播放地址失效，切换备用音源…");
                 MusicApi.resolveUrlFromBackup(s, (url, err) -> {
