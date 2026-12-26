@@ -910,6 +910,7 @@ public class PlayerActivity extends AppCompatActivity
         if (service != null) {
             String lower = q.toLowerCase(Locale.ROOT);
             for (Song s : service.getPlaylist()) {
+                if (s.online) continue;   // 播放队列里含在线歌，别当成本地结果重复计入
                 if (s.title.toLowerCase(Locale.ROOT).contains(lower)
                         || s.artist.toLowerCase(Locale.ROOT).contains(lower)
                         || s.album.toLowerCase(Locale.ROOT).contains(lower)) local.add(s);
@@ -926,8 +927,8 @@ public class PlayerActivity extends AppCompatActivity
             if (pending.decrementAndGet() == 0) {
                 int total = searchResults.size();
                 String msg = total > 0
-                        ? "共找到 " + total + " 首（本地 " + counts[0] + " · 网易云 " + counts[1]
-                          + " · 在线 " + counts[2] + "）"
+                        ? "共找到 " + total + " 首（去重后；本地 " + counts[0] + " · 网易云 " + counts[1]
+                          + " · 在线源 " + counts[2] + " 首）"
                         : "没有找到相关歌曲，换个关键词试试";
                 setStatus(msg);
                 if (hint != null) hint.setText(msg);
@@ -951,8 +952,10 @@ public class PlayerActivity extends AppCompatActivity
         // 3) 在线聚合主站 + 歌曲海：谁先回先显示
         MusicApi.searchStreaming(q, new MusicApi.StreamListCallback() {
             @Override public void onChunk(java.util.List<Song> chunk) {
+                if (chunk == null || chunk.isEmpty()) return;
+                // 「在线」统计按在线源实际返回条数计（否则与网易云重名的会被去重吞成 0，看着像在线搜不到）
+                counts[2] += chunk.size();
                 int added = mergeUnique(searchResults, chunk);
-                counts[2] += added;
                 if (added > 0) {
                     searchAdapter.notifyDataSetChanged();
                     String msg = "已找到 " + searchResults.size() + " 首 · 正在补全其它音源…";
@@ -962,8 +965,8 @@ public class PlayerActivity extends AppCompatActivity
             }
             @Override public void onDone(String error) {
                 String msg = searchResults.size() > 0
-                        ? "共找到 " + searchResults.size() + " 首（本地 " + counts[0]
-                          + " · 网易云 " + counts[1] + " · 在线 " + counts[2] + "）"
+                        ? "共找到 " + searchResults.size() + " 首（去重后；本地 " + counts[0]
+                          + " · 网易云 " + counts[1] + " · 在线源 " + counts[2] + " 首）"
                         : (error != null ? error : "没有找到相关歌曲");
                 setStatus(msg);
                 if (hint != null) hint.setText(msg);
@@ -990,6 +993,15 @@ public class PlayerActivity extends AppCompatActivity
         return t + "|" + a;
     }
 
+    /** 列表来源角标：本地 / 网易云 / 主站 / 歌曲海 */
+    private static String sourceTag(Song s) {
+        if (s == null) return "";
+        if (!s.online) return "[本地]";
+        if (s.provider == Song.PROVIDER_NETEASE) return "[网易云]";
+        if (s.provider == Song.PROVIDER_GEQUHAI) return "[歌曲海]";
+        return "[主站]";
+    }
+
     // ===== 歌曲列表适配器（网站样式） =====
     private class SongAdapter extends BaseAdapter {
         private final List<Song> data;
@@ -1004,13 +1016,22 @@ public class PlayerActivity extends AppCompatActivity
             if (v == null) v = LayoutInflater.from(PlayerActivity.this).inflate(R.layout.item_song, parent, false);
             Song s = data.get(i);
             ((TextView) v.findViewById(R.id.songIndex)).setText(String.valueOf(i + 1));
-            ((TextView) v.findViewById(R.id.songTitle)).setText(s.title);
             ((TextView) v.findViewById(R.id.songArtist)).setText(
                     s.artist + (s.album == null || s.album.isEmpty() ? "" : " - " + s.album));
             ((TextView) v.findViewById(R.id.songDur)).setText(s.duration > 0 ? fmt((int) s.duration) : "");
             boolean cur = service != null && service.currentSong() != null
                     && service.currentSong().cacheKey().equals(s.cacheKey());
             TextView title = v.findViewById(R.id.songTitle);
+            // 歌名旁标出播放源，方便定位哪个音源出问题
+            String tag = sourceTag(s);
+            SpannableString ts = new SpannableString(s.title + (tag.isEmpty() ? "" : "  " + tag));
+            if (!tag.isEmpty()) {
+                int start = s.title.length() + 2;
+                ts.setSpan(new AbsoluteSizeSpan(11, true), start, ts.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                ts.setSpan(new ForegroundColorSpan(ThemeManager.accent(PlayerActivity.this)),
+                        start, ts.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            title.setText(ts);
             title.setTextColor(cur ? ThemeManager.accent(PlayerActivity.this)
                     : ThemeManager.textMain(PlayerActivity.this));
             title.setTypeface(null, cur ? Typeface.BOLD : Typeface.NORMAL);
