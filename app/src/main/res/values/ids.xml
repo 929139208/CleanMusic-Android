@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 遥控器焦点高亮：暂存控件原始背景 / 标记已处理 -->
+    <item type="id" name="tv_focus_bg" />
+    <item type="id" name="tv_focus_done" />
+    <item type="id" name="tv_scaled" />
+</resources>
