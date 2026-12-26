@@ -224,6 +224,50 @@ public class MusicApi {
         });
     }
 
+    /** 主站结果里记录 url_id → sign：网易云来源的歌缺 sign 时可直接走主站完整源，免去 15s 重搜 */
+    private static final java.util.Map<String, String> MAIN_SIGN =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static volatile android.content.SharedPreferences signPrefs = null;
+
+    /** 启动时恢复历史 sign（持久化避免每次冷启动都要重新搜索一次主站） */
+    public static void init(android.content.Context ctx) {
+        if (signPrefs != null || ctx == null) return;
+        try {
+            android.content.SharedPreferences sp = ctx.getApplicationContext()
+                    .getSharedPreferences("cv_main_sign", android.content.Context.MODE_PRIVATE);
+            signPrefs = sp;
+            java.util.Map<String, ?> all = sp.getAll();
+            for (java.util.Map.Entry<String, ?> e : all.entrySet()) {
+                Object v = e.getValue();
+                if (v instanceof String && !((String) v).isEmpty()) MAIN_SIGN.put(e.getKey(), (String) v);
+            }
+        } catch (Throwable ignore) {}
+    }
+
+    private static void rememberSign(JSONObject o) {
+        if (o == null) return;
+        String sign = o.optString("sign", "");
+        String uid = o.optString("url_id", "");
+        String src = o.optString("source", "netease");
+        if (sign.isEmpty() || uid.isEmpty()) return;
+        String key = src + "|" + uid;
+        if (sign.equals(MAIN_SIGN.get(key))) return;
+        MAIN_SIGN.put(key, sign);
+        try {
+            if (signPrefs != null) signPrefs.edit().putString(key, sign).apply();
+        } catch (Throwable ignore) {}
+    }
+
+    private static String cachedSign(Song s) {
+        if (s == null) return null;
+        String src = nullToEmpty(s.source);
+        String uid = nullToEmpty(s.urlId);
+        if (uid.isEmpty()) return null;
+        String v = MAIN_SIGN.get(src + "|" + uid);
+        if (v == null) v = MAIN_SIGN.get("netease|" + uid);
+        return v;
+    }
+
     /** 去重键：歌名+歌手（小写去空格） */
     private static String dedupKey(Song s) {
         String t = s.title == null ? "" : s.title.toLowerCase().replaceAll("\\s", "");
@@ -261,6 +305,7 @@ public class MusicApi {
         for (int i = 0; i < arr.length(); i++) {
             JSONObject o = arr.optJSONObject(i);
             if (o == null) continue;
+            rememberSign(o);
             JSONArray ar = o.optJSONArray("artist");
             String artist = (ar != null && ar.length() > 0)
                     ? joinArray(ar) : o.optString("artist", "未知歌手");
@@ -363,15 +408,60 @@ public class MusicApi {
         resolveUrlInternal(s, cb, true, true);
     }
 
+    /** 后台预热下一首的播放直链（不回调 UI，只填直链缓存，下一首/播完自动切歌时秒开） */
+    public static void warmUrl(final Song s) {
+        if (s == null || !s.online) return;
+        String ck = urlCacheKey(s);
+        if (ck != null) {
+            CachedUrl hit = URL_CACHE.get(ck);
+            if (hit != null && System.currentTimeMillis() < hit.expireAt) return;
+        }
+        new Thread(() -> resolveUrlInternal(s, (url, err) -> {}, true, true), "cv-warm-url").start();
+    }
+
+    /** 同一直链的并发解析请求：预取与手动切歌撞上同一首时合并成一次，避免重复慢请求 */
+    private static final java.util.Map<String, java.util.List<StringCallback>> PENDING =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
     private static void resolveUrlInternal(final Song s, final StringCallback cb,
                                            final boolean allowFast, final boolean useCache) {
+        final String ck = urlCacheKey(s);
+        if (useCache && ck != null) {
+            CachedUrl hit = URL_CACHE.get(ck);
+            if (hit != null && System.currentTimeMillis() < hit.expireAt) {
+                deliverString(cb, hit.url, null);
+                return;
+            }
+            if (hit != null) URL_CACHE.remove(ck);
+            synchronized (PENDING) {
+                java.util.List<StringCallback> ex = PENDING.get(ck);
+                if (ex != null) { ex.add(cb); return; }
+                java.util.List<StringCallback> fresh = new ArrayList<>();
+                fresh.add(cb);
+                PENDING.put(ck, fresh);
+            }
+            resolveUrlCore(s, (v, e) -> {
+                java.util.List<StringCallback> list;
+                synchronized (PENDING) { list = PENDING.remove(ck); }
+                if (list == null) { deliverString(cb, v, e); return; }
+                for (StringCallback w : list) deliverString(w, v, e);
+            }, allowFast);
+            return;
+        }
+        resolveUrlCore(s, cb, allowFast);
+    }
+
+    /** 真正的解析分流（缓存命中/并发合并已在 resolveUrlInternal 处理） */
+    private static void resolveUrlCore(final Song s, final StringCallback cb, final boolean allowFast) {
+        final String ck = urlCacheKey(s);
         if (isNetease(s)) {
             // 网易云未登录大量返回 30/45 秒试听（128K、481~720KB），必须过最终拦截，
-            // 命中试听时改走主站完整源（实测同一首歌主站给 8~11MB 完整版）
+            // 拿不到完整版（或只给试听）时改走主站完整源（实测主站给 8~11MB 完整版）
             NeteaseApi.resolveUrl(s, (url, err) -> POOL.execute(() -> {
-                if (url != null && isPreviewClip(url, s)) {
-                    resolveMainFull(s, cb, url);
-                } else deliverString(cb, url, err);
+                if (url == null) { resolveMainFull(s, cb, null); return; }
+                if (isPreviewClip(url, s)) { resolveMainFull(s, cb, url); return; }
+                if (ck != null) URL_CACHE.put(ck, new CachedUrl(url, System.currentTimeMillis() + URL_TTL));
+                deliverString(cb, url, null);
             }));
             return;
         }
@@ -380,15 +470,6 @@ public class MusicApi {
                 upgradeFromPreview(s, cb, url);
             } else deliverString(cb, url, err);
         })); return; }
-        final String ck = urlCacheKey(s);
-        if (useCache) {
-            CachedUrl hit = ck == null ? null : URL_CACHE.get(ck);
-            if (hit != null && System.currentTimeMillis() < hit.expireAt) {
-                deliverString(cb, hit.url, null);
-                return;
-            }
-            if (hit != null) URL_CACHE.remove(ck);
-        }
         POOL.execute(() -> {
             try {
                 // 快速通道：网易云数字 ID 直接取官方 exhigh 320K（实测 0.1~0.2s，
@@ -514,13 +595,24 @@ public class MusicApi {
         }
     }
 
+    /** 试听片段兜底：强制重新解析完整版（主站/搜索完整源），忽略当前失效直链 */
+    public static void resolveFullVersion(final Song s, final StringCallback cb) {
+        if (s == null) { deliverString(cb, null, "没有歌曲"); return; }
+        resolveMainFull(s, cb, null);
+    }
+
     /** 主站完整源（实测同一首歌主站给 8~11MB 完整版，网易云未登录常给 30/45 秒试听） */
     private static void resolveMainFull(final Song s, final StringCallback cb, final String fallbackUrl) {
         POOL.execute(() -> {
             try {
+                String sign = nullToEmpty(s.sign);
+                if (sign.isEmpty()) {
+                    String cached = cachedSign(s);   // 搜索时顺手登记的主站 sign，省掉一次 10s+ 的重搜
+                    if (cached != null) sign = cached;
+                }
                 String body = "types=url&id=" + enc(nullToEmpty(s.urlId))
                         + "&source=" + enc(nullToEmpty(s.source))
-                        + "&sign=" + enc(nullToEmpty(s.sign));
+                        + "&sign=" + enc(sign);
                 String url = extractUrl(post(body));
                 if (url != null && !isPreviewClip(url, s)) {
                     String ck = urlCacheKey(s);
@@ -779,6 +871,7 @@ public class MusicApi {
         for (int i = 0; i < arr.length(); i++) {
             JSONObject o = arr.optJSONObject(i);
             if (o == null) continue;
+            rememberSign(o);
             JSONArray ar = o.optJSONArray("artist");
             String artist = (ar != null && ar.length() > 0)
                     ? joinArray(ar) : o.optString("artist", "未知歌手");
@@ -835,10 +928,28 @@ public class MusicApi {
             JSONObject it = arr.optJSONObject(0);
             if (it == null) return null;
             String u = it.optString("url", "");
-            if (!u.startsWith("http")) return null;
             long size = it.optLong("size", 0);
-            // 官方响应自带真实文件大小：<1.2MB 判为试听片段，不采用
-            if (size > 0 && size < 1_200_000L) return null;
+            // 官方响应自带真实文件大小：<1.2MB 判为试听片段，先试 meting 快捷完整源（实测 0.5s），
+            // 实在拿不到再返回 null 走主站/types=url 慢路径
+            if (u.startsWith("http") && size > 0 && size < 1_200_000L) {
+                String full = NeteaseApi.metingFullUrl(sid);
+                if (full == null) return null;
+                s.qualityTag = "320K";
+                if (cacheKey != null) {
+                    URL_CACHE.put(cacheKey, new CachedUrl(full, System.currentTimeMillis() + URL_TTL));
+                }
+                return full;
+            }
+            if (!u.startsWith("http")) {
+                String full = NeteaseApi.metingFullUrl(sid);
+                if (full != null) {
+                    s.qualityTag = "320K";
+                    if (cacheKey != null) {
+                        URL_CACHE.put(cacheKey, new CachedUrl(full, System.currentTimeMillis() + URL_TTL));
+                    }
+                }
+                return full;
+            }
             int br = it.optInt("br", 0);
             s.qualityTag = br >= 320000 ? "320K" : (br >= 192000 ? "192K" : "128K");
             if (cacheKey != null) {
