@@ -90,6 +90,10 @@ public class PlaybackService extends Service {
     private final Set<String> cacheRetryKeys = new HashSet<>();
     // 在线歌直链播放失败时，强制切备用音源重试（每首歌只切一次，避免死循环）
     private final Set<String> sourceRetryKeys = new HashSet<>();
+    // 试听片段兜底：播放器实测时长远小于歌曲标称时长时强切完整源（每首歌只切一次）
+    private final Set<String> previewGuardKeys = new HashSet<>();
+    // 正在联网解析当前歌的直链：界面据此显示「正在获取在线播放地址…」而不是停在上一首
+    private volatile boolean resolving = false;
     private MediaSessionCompat mediaSession;
     private SharedPreferences prefs;
     private final Random random = new Random();
@@ -139,6 +143,7 @@ public class PlaybackService extends Service {
 
     @Override public void onCreate() {
         super.onCreate();
+        MusicApi.init(this);
         prefs = getSharedPreferences(PREF, MODE_PRIVATE);
         orderMode = prefs.getInt(K_ORDER, ORDER_ALL);
         createChannel();
@@ -162,6 +167,40 @@ public class PlaybackService extends Service {
             }
         });
         player.setOnPreparedListener(mp -> {
+            // 试听片段兜底：列表标称几分钟、实际只给 30 秒片段的，用播放器实测时长的把它拦下，
+            // 自动改走主站完整源（每首歌只强切一次，避免死循环）。
+            Song cur = currentSong();
+            if (cur != null && cur.online && !cur.usingLocalCopy
+                    && cur.duration >= 60_000L
+                    && (cur.cachePath == null || cur.cachePath.isEmpty())) {
+                int actual = 0;
+                try { actual = mp.getDuration(); } catch (Throwable ignored) {}
+                if (actual > 0 && actual < cur.duration * 6 / 10
+                        && !previewGuardKeys.contains(cur.cacheKey())) {
+                    previewGuardKeys.add(cur.cacheKey());
+                    prepared = false;
+                    AudioCache.remove(this, cur);
+                    cur.cachePath = null;
+                    cur.streamUrl = null;
+                    MusicApi.invalidateUrl(cur);
+                    resolving = true;
+                    status("检测到试听片段，正在切换完整音源…");
+                    final int token = playToken;
+                    MusicApi.resolveFullVersion(cur, (url, err) -> {
+                        if (token != playToken) return;
+                        resolving = false;
+                        if (url == null) {
+                            status("该歌曲目前只有试听，暂无完整版音源");
+                            notifyState();
+                            return;
+                        }
+                        cur.streamUrl = url;
+                        lastRoute = "完整音源";
+                        startSource(cur);
+                    });
+                    return;
+                }
+            }
             prepared = true;
             if (pendingSeek > 0) {
                 try { mp.seekTo(pendingSeek); } catch (Throwable ignored) {}
@@ -171,6 +210,7 @@ public class PlaybackService extends Service {
             saveState();
             notifyState();
             updateNotification();
+            schedulePrefetchNext();
         });
         player.setOnErrorListener((mp, what, extra) -> {
             Log.e(TAG, "player error what=" + what + " extra=" + extra);
@@ -432,6 +472,7 @@ public class PlaybackService extends Service {
 
     public List<Song> getPlaylist() { return playlist; }
     public int getCurrentIndex() { return current; }
+    public boolean isResolving() { return resolving; }
     public boolean isPlaying() { return player != null && player.isPlaying(); }
 
     public void playIndex(int idx) {
@@ -442,6 +483,24 @@ public class PlaybackService extends Service {
         addRecent(s);
         saveState();
         startSong(s);
+    }
+
+    /** 当前歌起播 3 秒后在后台预热下一首直链：下一首（含自动播完切歌）基本秒开 */
+    private final Runnable prefetchRunnable = () -> prefetchNextUrl();
+
+    private void schedulePrefetchNext() {
+        mainHandler.removeCallbacks(prefetchRunnable);
+        mainHandler.postDelayed(prefetchRunnable, 3000);
+    }
+
+    private void prefetchNextUrl() {
+        if (playlist.size() < 2) return;
+        int n = (current + 1) % playlist.size();
+        Song next = playlist.get(n);
+        if (next == null || !next.online || next.usingLocalCopy) return;
+        String cached = AudioCache.cachedPath(this, next);
+        if (cached != null && new java.io.File(cached).length() >= 1_200_000L) return;
+        MusicApi.warmUrl(next);
     }
 
     /** 单曲手动选音源：只对下一次解析生效，播完自动恢复自动线路 */
@@ -458,6 +517,15 @@ public class PlaybackService extends Service {
         final int token = ++playToken;
         final int route = pendingRoute;
         pendingRoute = MusicApi.ROUTE_AUTO;
+        // 切歌立即刷新界面：标题/封面先换成新歌、进度归零、显示「正在获取在线播放地址…」，
+        // 不能等联网解析完成才更新（否则上一首播完后界面停在旧歌结尾，看起来像“切不了下一首”）
+        prepared = false;
+        resolving = false;
+        // 切歌时先停下旧音频，避免新歌解析期间还在播上一首
+        try {
+            if (player != null && player.isPlaying()) player.stop();
+        } catch (Throwable ignored) {}
+        notifyState();
         if (s.online) {
             s.usingLocalCopy = false;   // 先清除，命中本地高音质时再置 true
             if (route == MusicApi.ROUTE_AUTO) {
@@ -485,10 +553,16 @@ public class PlaybackService extends Service {
             }
             // 无缓存或手动选源：在线歌的播放直链是临时的，每次播放都强制重新解析
             s.streamUrl = null;
+            resolving = true;
             status("正在获取在线播放地址…");
             MusicApi.resolveUrlWithRoute(s, route, (url, err) -> {
                 if (token != playToken) return;
-                if (url == null) { status(err == null ? "播放地址失效" : err); return; }
+                resolving = false;
+                if (url == null) {
+                    status(err == null ? "播放地址失效" : err);
+                    notifyState();
+                    return;
+                }
                 lastRoute = MusicApi.routeName(route);
                 s.streamUrl = url;
                 startSource(s);
@@ -501,6 +575,7 @@ public class PlaybackService extends Service {
 
     private void startSource(Song s) {
         try {
+            resolving = false;
             prepared = false;
             player.reset();
             bufferingSinceMs = 0;
