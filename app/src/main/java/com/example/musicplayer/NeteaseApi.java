@@ -125,7 +125,7 @@ public class NeteaseApi {
         Song s = Song.online(sid, title, artistStr,
                 album.isEmpty() ? "网易云音乐" : album,
                 sid, sid, sid, "netease", "", "", Song.PROVIDER_NETEASE);
-        s.duration = song.optLong("dt", song.optLong("duration", 0)) / 1000L;
+        s.duration = song.optLong("dt", song.optLong("duration", 0)); // 毫秒，与 Song.duration 统一
         if (cover != null && !cover.isEmpty()) s.picUrl = cover;
         return s;
     }
