@@ -472,9 +472,10 @@ public class PlaybackService extends Service {
                     startSource(s);
                     return;
                 }
-                // ② 其次：APP 自己缓存的低音质副本（离线可用、免解析直链）
+                // ② 其次：APP 自己缓存的低音质副本（离线可用、免解析直链）；
+                // 小于 1.2MB 的历史试听缓存不复用，改走在线完整源
                 String cached = AudioCache.cachedPath(this, s);
-                if (cached != null) {
+                if (cached != null && new java.io.File(cached).length() >= 1_200_000L) {
                     s.cachePath = cached;
                     lastRoute = "本地缓存";
                     status("播放本地缓存");
