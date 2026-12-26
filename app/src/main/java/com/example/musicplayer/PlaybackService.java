@@ -444,39 +444,56 @@ public class PlaybackService extends Service {
         startSong(s);
     }
 
+    /** 单曲手动选音源：只对下一次解析生效，播完自动恢复自动线路 */
+    private int pendingRoute = MusicApi.ROUTE_AUTO;
+    private String lastRoute = MusicApi.routeName(MusicApi.ROUTE_AUTO);
+    public void setPendingRoute(int route) { pendingRoute = route; }
+    public String getLastRoute() { return lastRoute; }
+    public void replayCurrent() {
+        Song s = currentSong();
+        if (s != null) startSong(s);
+    }
+
     private void startSong(Song s) {
         final int token = ++playToken;
+        final int route = pendingRoute;
+        pendingRoute = MusicApi.ROUTE_AUTO;
         if (s.online) {
             s.usingLocalCopy = false;   // 先清除，命中本地高音质时再置 true
-            // ① 最高优先：本地音乐库里有同名同歌手的高音质文件 → 直接播本地文件
-            Song local = findLocalMatch(s);
-            if (local != null && local.path != null && !local.path.isEmpty()
-                    && localPathPlayable(local.path)) {
-                s.cachePath = local.path;   // 借用 cachePath 作为播放源，UI 仍按在线歌显示封面/歌词
-                s.usingLocalCopy = true;     // 标记当前播的是本地高音质文件，供状态栏显示
-                status("播放本地高音质版");
-                startSource(s);
-                return;
+            if (route == MusicApi.ROUTE_AUTO) {
+                // ① 最高优先：本地音乐库里有同名同歌手的高音质文件 → 直接播本地文件
+                Song local = findLocalMatch(s);
+                if (local != null && local.path != null && !local.path.isEmpty()
+                        && localPathPlayable(local.path)) {
+                    s.cachePath = local.path;   // 借用 cachePath 作为播放源，UI 仍按在线歌显示封面/歌词
+                    s.usingLocalCopy = true;     // 标记当前播的是本地高音质文件，供状态栏显示
+                    lastRoute = "本地高音质";
+                    status("播放本地高音质版");
+                    startSource(s);
+                    return;
+                }
+                // ② 其次：APP 自己缓存的低音质副本（离线可用、免解析直链）
+                String cached = AudioCache.cachedPath(this, s);
+                if (cached != null) {
+                    s.cachePath = cached;
+                    lastRoute = "本地缓存";
+                    status("播放本地缓存");
+                    startSource(s);
+                    return;
+                }
             }
-            // ② 其次：APP 自己缓存的低音质副本（离线可用、免解析直链）
-            String cached = AudioCache.cachedPath(this, s);
-            if (cached != null) {
-                s.cachePath = cached;
-                status("播放本地缓存");
-                startSource(s);
-                return;
-            }
-            // 无缓存：在线歌的播放直链是临时的（见 MusicApi.resolveUrl 注释），
-            // 每次播放都强制重新解析，不信任对象里可能过期的旧 streamUrl。
+            // 无缓存或手动选源：在线歌的播放直链是临时的，每次播放都强制重新解析
             s.streamUrl = null;
             status("正在获取在线播放地址…");
-            MusicApi.resolveUrl(s, (url, err) -> {
+            MusicApi.resolveUrlWithRoute(s, route, (url, err) -> {
                 if (token != playToken) return;
                 if (url == null) { status(err == null ? "播放地址失效" : err); return; }
+                lastRoute = MusicApi.routeName(route);
                 s.streamUrl = url;
                 startSource(s);
             });
         } else {
+            lastRoute = "本地文件";
             startSource(s);
         }
     }
