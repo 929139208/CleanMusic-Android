@@ -339,19 +339,19 @@ public class MusicApi {
                 });
                 break;
             case ROUTE_LOSSLESS:
-                NeteaseApi.resolveUrl(s, (url, err) -> {
+                NeteaseApi.resolveUrl(s, (url, err) -> POOL.execute(() -> {
                     if (url != null && isPreviewClip(url, s)) resolveMainFull(s, cb, url);
                     else deliverString(cb, url, err);
-                });
+                }));
                 break;
             case ROUTE_MAIN:
                 resolveUrlInternal(s, cb, false, false);
                 break;
             case ROUTE_BACKUP:
-                GequhaiApi.resolveUrl(s, (url, err) -> {
+                GequhaiApi.resolveUrl(s, (url, err) -> POOL.execute(() -> {
                     if (url != null && isPreviewClip(url, s)) upgradeFromPreview(s, cb, url);
                     else deliverString(cb, url, err);
-                });
+                }));
                 break;
             default:
                 resolveUrl(s, cb);
@@ -368,18 +368,18 @@ public class MusicApi {
         if (isNetease(s)) {
             // 网易云未登录大量返回 30/45 秒试听（128K、481~720KB），必须过最终拦截，
             // 命中试听时改走主站完整源（实测同一首歌主站给 8~11MB 完整版）
-            NeteaseApi.resolveUrl(s, (url, err) -> {
+            NeteaseApi.resolveUrl(s, (url, err) -> POOL.execute(() -> {
                 if (url != null && isPreviewClip(url, s)) {
                     resolveMainFull(s, cb, url);
                 } else deliverString(cb, url, err);
-            });
+            }));
             return;
         }
-        if (isBackup(s)) { GequhaiApi.resolveUrl(s, (url, err) -> {
+        if (isBackup(s)) { GequhaiApi.resolveUrl(s, (url, err) -> POOL.execute(() -> {
             if (url != null && isPreviewClip(url, s)) {
                 upgradeFromPreview(s, cb, url);
             } else deliverString(cb, url, err);
-        }); return; }
+        })); return; }
         final String ck = urlCacheKey(s);
         if (useCache) {
             CachedUrl hit = ck == null ? null : URL_CACHE.get(ck);
@@ -435,16 +435,39 @@ public class MusicApi {
                 }
             });
 
-    private static boolean isPreviewClip(String url, Song song) {
+    /** 试听探测专用线程池：主线程绝对不能发网络请求（见 isPreviewClip） */
+    private static final java.util.concurrent.ExecutorService PROBE_POOL =
+            java.util.concurrent.Executors.newCachedThreadPool();
+
+    private static boolean isPreviewClip(final String url, Song song) {
         if (url == null || !url.startsWith("http")) return false;
+        Boolean cached = PREVIEW_CACHE.get(url);
+        if (cached != null) return cached;
+        // NeteaseApi 的回调在主线程（MAIN.post）：若直接在回调里做 Range 请求，Android 会抛
+        // NetworkOnMainThreadException，又被 catch(Throwable) 吞成 false → 30 秒试听被放行。
+        // 因此主线程调用时转给后台线程探测后再取结果。
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            try {
+                java.util.concurrent.Future<Boolean> f =
+                        PROBE_POOL.submit(() -> probePreview(url));
+                return f.get(4200, java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (Throwable e) {
+                return false;
+            }
+        }
+        return probePreview(url);
+    }
+
+    /** 真正的 Range 探测：返回 true=试听/截断片段；异常时返回 false 不误杀 */
+    private static boolean probePreview(String url) {
         Boolean cached = PREVIEW_CACHE.get(url);
         if (cached != null) return cached;
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(url).openConnection();
             conn.setRequestMethod("GET");
-            conn.setConnectTimeout(1800);
-            conn.setReadTimeout(1800);
+            conn.setConnectTimeout(2500);
+            conn.setReadTimeout(2500);
             conn.setInstanceFollowRedirects(true);
             conn.setRequestProperty("User-Agent",
                     "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36");
@@ -482,10 +505,10 @@ public class MusicApi {
         boolean canUseNetease = "netease".equalsIgnoreCase(nullToEmpty(s == null ? null : s.source))
                 || numericId.matches("\\d{6,}");
         if (canUseNetease) {
-            NeteaseApi.resolveUrl(s, (url, err) -> {
+            NeteaseApi.resolveUrl(s, (url, err) -> POOL.execute(() -> {
                 if (url != null && !isPreviewClip(url, s)) { deliverString(cb, url, null); return; }
                 resolveMainFull(s, cb, fallbackUrl);
-            });
+            }));
         } else {
             resolveMainFull(s, cb, fallbackUrl);
         }
@@ -569,10 +592,10 @@ public class MusicApi {
             }
             Song hit = pickBest(list, s);
             if (kind == 1) GequhaiApi.resolvePic(hit, cb);
-            else GequhaiApi.resolveUrl(hit, (url, e) -> {
+            else GequhaiApi.resolveUrl(hit, (url, e) -> POOL.execute(() -> {
                 if (url != null && isPreviewClip(url, s)) resolveByMainSearch(s, cb);
                 else deliverString(cb, url, e);
-            });
+            }));
         });
     }
 
