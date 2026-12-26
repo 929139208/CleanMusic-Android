@@ -145,6 +145,7 @@ public class PlayerActivity extends AppCompatActivity
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        MusicApi.init(this);
         prefs = getSharedPreferences(PREF, MODE_PRIVATE);
         // 升级到汽水黑主题：仅首次迁移一次，用户之后可自由切回旧主题
         if (!prefs.getBoolean("soda_migrated", false)) {
@@ -1102,6 +1103,11 @@ public class PlayerActivity extends AppCompatActivity
     }
 
     private void refreshStatus() {
+        // 联网解析直链期间保持显示加载提示，不要 2.5 秒后被常规状态行盖掉
+        if (service != null && service.isResolving()) {
+            lyricStatus.setText("正在获取在线播放地址…");
+            return;
+        }
         if (System.currentTimeMillis() < statusUntil || service == null) return;
         Song s = service.currentSong();
         StringBuilder sb = new StringBuilder();
