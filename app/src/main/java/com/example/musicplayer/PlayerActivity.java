@@ -24,11 +24,13 @@ import android.text.style.AbsoluteSizeSpan;
 import android.text.style.ForegroundColorSpan;
 import android.text.style.StyleSpan;
 import android.util.Log;
+import android.view.KeyEvent;
 import android.view.LayoutInflater;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
+import android.view.inputmethod.EditorInfo;
 import android.widget.ScrollView;
 import android.widget.ArrayAdapter;
 import android.widget.BaseAdapter;
@@ -306,6 +308,15 @@ public class PlayerActivity extends AppCompatActivity
         lvSearch = findViewById(R.id.lvSearch);
         tvListName = findViewById(R.id.tvListName);
         etSearch = findViewById(R.id.etSearch);
+        etSearch.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_SEARCH
+                    || (event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
+                        && event.getAction() == KeyEvent.ACTION_DOWN)) {
+                doSearch();
+                return true;
+            }
+            return false;
+        });
         historyRow = findViewById(R.id.historyRow);
 
         songAdapter = new SongAdapter(new ArrayList<>());
@@ -446,10 +457,7 @@ public class PlayerActivity extends AppCompatActivity
             service.playIndex(pos);
             switchTab(TAB_PLAYING);
         });
-        findViewById(R.id.btnSearchLocal).setOnClickListener(v -> doSearch(false));
-        findViewById(R.id.btnSearchOnline).setOnClickListener(v -> doSearch(true));
-        View btnLossless = findViewById(R.id.btnSearchLossless);
-        if (btnLossless != null) btnLossless.setOnClickListener(v -> doSearch(false, true));
+        findViewById(R.id.btnSearchAll).setOnClickListener(v -> doSearch());
         findViewById(R.id.btnClearHistory).setOnClickListener(v -> {
             searchHistory.clear();
             prefs.edit().putString(K_SEARCH_HISTORY, "").apply();
@@ -881,43 +889,105 @@ public class PlayerActivity extends AppCompatActivity
             chip.setLayoutParams(lp);
             chip.setOnClickListener(v -> {
                 etSearch.setText(q);
-                doSearch(true);
+                doSearch();
             });
             historyRow.addView(chip);
         }
     }
 
-    private void doSearch(boolean online) { doSearch(online, false); }
-
-    /** mode: online=是否在线；netease=true 时走网易云音源（尽力取无损，失败退 320K） */
-    private void doSearch(boolean online, boolean netease) {
-        String q = etSearch.getText().toString().trim();
+    /** 统一搜索：本地即时出结果 + 网易云与在线聚合流式追加，全程有进度提示 */
+    private void doSearch() {
+        final String q = etSearch.getText().toString().trim();
         if (q.isEmpty()) { Toast.makeText(this, "请输入关键词", Toast.LENGTH_SHORT).show(); return; }
         saveSearchKeyword(q);
-        setStatus("正在搜索…");
-        if (online || netease) {
-            MusicApi.ListCallback cb = (list, err) -> {
-                searchResults.clear();
-                if (list != null) searchResults.addAll(list);
+        searchResults.clear();
+        searchAdapter.notifyDataSetChanged();
+        final android.widget.TextView hint = findViewById(R.id.tvSearchHint);
+        if (hint != null) hint.setText("正在搜索「" + q + "」…");
+
+        // 1) 本地：毫秒级，立刻显示
+        final java.util.List<Song> local = new java.util.ArrayList<>();
+        if (service != null) {
+            String lower = q.toLowerCase(Locale.ROOT);
+            for (Song s : service.getPlaylist()) {
+                if (s.title.toLowerCase(Locale.ROOT).contains(lower)
+                        || s.artist.toLowerCase(Locale.ROOT).contains(lower)
+                        || s.album.toLowerCase(Locale.ROOT).contains(lower)) local.add(s);
+            }
+        }
+        mergeUnique(searchResults, local);
+        searchAdapter.notifyDataSetChanged();
+        final int[] counts = {local.size(), 0, 0}; // 本地 / 网易云 / 在线
+        final java.util.concurrent.atomic.AtomicInteger pending =
+                new java.util.concurrent.atomic.AtomicInteger(2);
+        setStatus("本地 " + counts[0] + " 首 · 正在搜索在线…");
+        if (hint != null) hint.setText("本地 " + counts[0] + " 首 · 正在搜索网易云与在线，结果陆续显示…");
+        Runnable finish = () -> {
+            if (pending.decrementAndGet() == 0) {
+                int total = searchResults.size();
+                String msg = total > 0
+                        ? "共找到 " + total + " 首（本地 " + counts[0] + " · 网易云 " + counts[1]
+                          + " · 在线 " + counts[2] + "）"
+                        : "没有找到相关歌曲，换个关键词试试";
+                setStatus(msg);
+                if (hint != null) hint.setText(msg);
+            }
+        };
+
+        // 2) 网易云官方搜索（无损优先，通常 0.2~1s）
+        NeteaseApi.search(q, (list, err) -> {
+            int added = mergeUnique(searchResults, list);
+            counts[1] = added;
+            if (added > 0) {
                 searchAdapter.notifyDataSetChanged();
-                setStatus(err != null ? err
-                        : (netease ? "网易云找到 " : "在线找到 ") + searchResults.size() + " 首");
-            };
-            if (netease) MusicApi.searchNetease(q, cb);
-            else MusicApi.search(q, cb);
-        } else {
-            searchResults.clear();
-            if (service != null) {
-                String lower = q.toLowerCase(Locale.ROOT);
-                for (Song s : service.getPlaylist()) {
-                    if (s.title.toLowerCase(Locale.ROOT).contains(lower)
-                            || s.artist.toLowerCase(Locale.ROOT).contains(lower)
-                            || s.album.toLowerCase(Locale.ROOT).contains(lower)) searchResults.add(s);
+                String msg = "已找到 " + searchResults.size() + " 首（本地 " + counts[0]
+                        + " · 网易云 " + counts[1] + "）· 仍在搜索在线…";
+                setStatus(msg);
+                if (hint != null) hint.setText(msg);
+            }
+            finish.run();
+        });
+
+        // 3) 在线聚合主站 + 歌曲海：谁先回先显示
+        MusicApi.searchStreaming(q, new MusicApi.StreamListCallback() {
+            @Override public void onChunk(java.util.List<Song> chunk) {
+                int added = mergeUnique(searchResults, chunk);
+                counts[2] += added;
+                if (added > 0) {
+                    searchAdapter.notifyDataSetChanged();
+                    String msg = "已找到 " + searchResults.size() + " 首 · 正在补全其它音源…";
+                    setStatus(msg);
+                    if (hint != null) hint.setText(msg);
                 }
             }
-            searchAdapter.notifyDataSetChanged();
-            setStatus("本地找到 " + searchResults.size() + " 首");
+            @Override public void onDone(String error) {
+                String msg = searchResults.size() > 0
+                        ? "共找到 " + searchResults.size() + " 首（本地 " + counts[0]
+                          + " · 网易云 " + counts[1] + " · 在线 " + counts[2] + "）"
+                        : (error != null ? error : "没有找到相关歌曲");
+                setStatus(msg);
+                if (hint != null) hint.setText(msg);
+                finish.run();
+            }
+        });
+    }
+
+    /** 按歌名+歌手去重追加，返回新增条数 */
+    private static int mergeUnique(java.util.List<Song> dst, java.util.List<Song> src) {
+        if (src == null || src.isEmpty()) return 0;
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (Song s : dst) seen.add(songDedupKey(s));
+        int added = 0;
+        for (Song s : src) {
+            if (seen.add(songDedupKey(s))) { dst.add(s); added++; }
         }
+        return added;
+    }
+
+    private static String songDedupKey(Song s) {
+        String t = s.title == null ? "" : s.title.toLowerCase(Locale.ROOT).replaceAll("\\s", "");
+        String a = s.artist == null ? "" : s.artist.toLowerCase(Locale.ROOT).replaceAll("\\s", "");
+        return t + "|" + a;
     }
 
     // ===== 歌曲列表适配器（网站样式） =====
@@ -1056,7 +1126,8 @@ public class PlayerActivity extends AppCompatActivity
                 "夜间模式：" + (night ? "开" : "关"),
                 "查看大封面",
                 "重新扫描本地歌曲",
-                "清除已下载缓存"
+                "清除已下载缓存",
+                "手动选音源解析"
         };
         new AlertDialog.Builder(this)
                 .setTitle("更多功能")
@@ -1093,9 +1164,40 @@ public class PlayerActivity extends AppCompatActivity
                         case 10: showBigCover(); break;
                         case 11: doScan(); break;
                         case 12: clearCache(); break;
+                        case 13: showSourceRouteDialog(); break;
                     }
                 })
                 .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    /** 单曲手动选音源解析：试听或失效时可一键换线路（只对当前歌生效，下一首恢复自动） */
+    private void showSourceRouteDialog() {
+        Song s = service != null ? service.currentSong() : null;
+        if (s == null || !s.online) {
+            Toast.makeText(this, "本地歌曲无需在线解析", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final int[] routes = {
+                MusicApi.ROUTE_AUTO, MusicApi.ROUTE_OFFICIAL, MusicApi.ROUTE_LOSSLESS,
+                MusicApi.ROUTE_MAIN, MusicApi.ROUTE_BACKUP
+        };
+        final String[] labels = {
+                "自动选择（推荐）· 最快且自动避开试听",
+                "网易云官方 320K · 最快约 0.1 秒",
+                "网易云无损 FLAC 优先 · 慢但音质最好",
+                "聚合主站 yinyueku · 备用线路",
+                "歌曲海备用 · 最后一重兜底"
+        };
+        new AlertDialog.Builder(this)
+                .setTitle("当前歌曲解析线路：" + s.title)
+                .setItems(labels, (d, which) -> {
+                    service.setPendingRoute(routes[which]);
+                    Toast.makeText(this, "已切换：" + MusicApi.routeName(routes[which]) + "，正在重新加载…",
+                            Toast.LENGTH_SHORT).show();
+                    service.replayCurrent();
+                })
+                .setNegativeButton("取消", null)
                 .show();
     }
 
@@ -1249,6 +1351,7 @@ public class PlayerActivity extends AppCompatActivity
             msg.append("无损FLAC  — 置灰\n高清320K  — 置灰\n标准128K  — 置灰");
         }
         msg.append("\n\n按实播解码规格判定，不虚标音质。");
+        if (service != null) msg.append("\n当前解析线路：").append(service.getLastRoute());
         new AlertDialog.Builder(this)
                 .setTitle("音质详情")
                 .setMessage(msg.toString())
