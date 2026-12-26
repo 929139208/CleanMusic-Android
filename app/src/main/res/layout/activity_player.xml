@@ -337,38 +337,26 @@
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:orientation="horizontal"
+                android:orientation="vertical"
                 android:paddingStart="10dp"
                 android:paddingEnd="10dp">
                 <Button
-                    android:id="@+id/btnSearchLocal"
-                    android:layout_width="0dp"
+                    android:id="@+id/btnSearchAll"
+                    android:layout_width="match_parent"
                     android:layout_height="38dp"
-                    android:layout_weight="1"
-                    android:text="搜本地"
+                    android:text="搜索（本地 + 在线 + 网易云）"
                     android:textSize="13sp"
                     android:background="#33FFFFFF"
                     android:textColor="#FFFFFF" />
-                <Button
-                    android:id="@+id/btnSearchOnline"
-                    android:layout_width="0dp"
-                    android:layout_height="38dp"
-                    android:layout_weight="1"
-                    android:layout_marginStart="6dp"
-                    android:text="搜在线"
-                    android:textSize="13sp"
-                    android:background="#33FFFFFF"
-                    android:textColor="#FFFFFF" />
-                <Button
-                    android:id="@+id/btnSearchLossless"
-                    android:layout_width="0dp"
-                    android:layout_height="38dp"
-                    android:layout_weight="1"
-                    android:layout_marginStart="6dp"
-                    android:text="搜网易云"
-                    android:textSize="13sp"
-                    android:background="#33FFFFFF"
-                    android:textColor="#FFFFFF" />
+                <TextView
+                    android:id="@+id/tvSearchHint"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:paddingTop="6dp"
+                    android:paddingBottom="2dp"
+                    android:text="输入歌名或歌手后点搜索，结果会分批显示"
+                    android:textColor="#CCFFFFFF"
+                    android:textSize="12sp" />
             </LinearLayout>
             <ListView
                 android:id="@+id/lvSearch"
