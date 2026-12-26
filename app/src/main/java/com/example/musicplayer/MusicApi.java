@@ -251,14 +251,24 @@ public class MusicApi {
      * 试听片段检测：Range bytes=0-0 取真实总长度，明显过短（<1.2MB，约 30s@320K / 75s@128K）
      * 且歌曲本身不是短音频时判为试听/截断片段。探测失败时不误杀，按正常链接放行。
      */
+    /** 探测结果短缓存：同一条直链切回来时零额外等待 */
+    private static final java.util.Map<String, Boolean> PREVIEW_CACHE =
+            java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<String, Boolean>(128) {
+                @Override protected boolean removeEldestEntry(java.util.Map.Entry<String, Boolean> e) {
+                    return size() > 128;
+                }
+            });
+
     private static boolean isPreviewClip(String url, Song song) {
         if (url == null || !url.startsWith("http")) return false;
+        Boolean cached = PREVIEW_CACHE.get(url);
+        if (cached != null) return cached;
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(url).openConnection();
             conn.setRequestMethod("GET");
-            conn.setConnectTimeout(6000);
-            conn.setReadTimeout(6000);
+            conn.setConnectTimeout(1800);
+            conn.setReadTimeout(1800);
             conn.setInstanceFollowRedirects(true);
             conn.setRequestProperty("User-Agent",
                     "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36");
@@ -280,7 +290,9 @@ public class MusicApi {
             // 已知时长且明显是短音频（<120s）时不拦截；未知时长按 1.2MB 阈值判断
             long dur = song == null ? 0 : song.duration;
             if (dur > 0 && dur < 120000L) return false;
-            return total < 1_200_000L;
+            boolean preview = total < 1_200_000L;
+            PREVIEW_CACHE.put(url, preview);
+            return preview;
         } catch (Throwable e) {
             return false;
         } finally {
