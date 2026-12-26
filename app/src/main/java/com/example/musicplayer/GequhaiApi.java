@@ -238,40 +238,100 @@ public class GequhaiApi {
         return URLEncoder.encode(s == null ? "" : s, "UTF-8");
     }
 
-    private static String get(String url) throws Exception {
-        HttpURLConnection conn = null;
+    // Cookie 池：歌曲海搜索页首次直连返回 403 + Set-Cookie，必须带着该 Cookie 重试才给结果
+    // （实测不带 Cookie 永远 403，导致「歌曲海」结果恒为空）
+    private static final java.util.Map<String, String> COOKIE_JAR =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static void applyCookies(HttpURLConnection conn) {
+        if (COOKIE_JAR.isEmpty()) return;
+        StringBuilder sb = new StringBuilder();
+        for (java.util.Map.Entry<String, String> e : COOKIE_JAR.entrySet()) {
+            if (sb.length() > 0) sb.append("; ");
+            sb.append(e.getKey()).append('=').append(e.getValue());
+        }
+        conn.setRequestProperty("Cookie", sb.toString());
+    }
+
+    private static void saveCookies(HttpURLConnection conn) {
+        java.util.Map<String, java.util.List<String>> h = conn.getHeaderFields();
+        if (h == null) return;
+        for (java.util.Map.Entry<String, java.util.List<String>> e : h.entrySet()) {
+            String key = e.getKey();
+            if (key == null || !key.equalsIgnoreCase("Set-Cookie") || e.getValue() == null) continue;
+            for (String line : e.getValue()) {
+                if (line == null) continue;
+                int semi = line.indexOf(';');
+                String kv = semi > 0 ? line.substring(0, semi) : line;
+                int eq = kv.indexOf('=');
+                if (eq > 0) COOKIE_JAR.put(kv.substring(0, eq).trim(), kv.substring(eq + 1).trim());
+            }
+        }
+    }
+
+    private static void drain(HttpURLConnection conn) {
         try {
-            conn = (HttpURLConnection) new URL(url).openConnection();
-            conn.setRequestMethod("GET");
-            conn.setConnectTimeout(12000);
-            conn.setReadTimeout(12000);
-            conn.setInstanceFollowRedirects(true);
-            conn.setRequestProperty("User-Agent", UA);
-            conn.setRequestProperty("Referer", BASE + "/");
-            if (conn.getResponseCode() != 200) return null;
-            return read(conn);
-        } finally { if (conn != null) conn.disconnect(); }
+            java.io.InputStream es = conn.getErrorStream();
+            if (es != null) {
+                byte[] buf = new byte[1024];
+                while (es.read(buf) > 0) { /* 丢弃 */ }
+                es.close();
+            }
+        } catch (Throwable ignore) {}
+    }
+
+    private static String get(String url) throws Exception {
+        for (int attempt = 0; attempt < 4; attempt++) {
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(url).openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(12000);
+                conn.setReadTimeout(12000);
+                conn.setInstanceFollowRedirects(true);
+                conn.setRequestProperty("User-Agent", UA);
+                conn.setRequestProperty("Referer", BASE + "/");
+                applyCookies(conn);
+                int code = conn.getResponseCode();
+                saveCookies(conn);
+                if (code == 200) return read(conn);
+                drain(conn);
+                if (code != 403) return null;
+                // 403 为 Cookie 校验：带新 Cookie 立即重试
+            } finally { if (conn != null) conn.disconnect(); }
+        }
+        return null;
     }
 
     private static String post(String path, String body) throws Exception {
-        HttpURLConnection conn = null;
-        try {
-            conn = (HttpURLConnection) new URL(BASE + path).openConnection();
-            conn.setRequestMethod("POST");
-            conn.setConnectTimeout(12000);
-            conn.setReadTimeout(12000);
-            conn.setDoOutput(true);
-            conn.setRequestProperty("User-Agent", UA);
-            conn.setRequestProperty("Referer", BASE + "/");
-            conn.setRequestProperty("Origin", BASE);
-            conn.setRequestProperty("X-Requested-With", "XMLHttpRequest");
-            conn.setRequestProperty("X-Custom-Header", "Key");
-            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
-            byte[] data = body.getBytes(StandardCharsets.UTF_8);
-            OutputStream os = conn.getOutputStream();
-            os.write(data); os.flush(); os.close();
-            return read(conn);
-        } finally { if (conn != null) conn.disconnect(); }
+        for (int attempt = 0; attempt < 3; attempt++) {
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(BASE + path).openConnection();
+                conn.setRequestMethod("POST");
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(15000);
+                conn.setDoOutput(true);
+                conn.setRequestProperty("User-Agent", UA);
+                conn.setRequestProperty("Referer", BASE + "/");
+                conn.setRequestProperty("Origin", BASE);
+                // 站点 play.js 原生请求用的就是 X-Requested-With: http；换成 XMLHttpRequest 会被 /api/music 直接 403
+                conn.setRequestProperty("X-Requested-With", "http");
+                conn.setRequestProperty("X-Custom-Header", "Key");
+                conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
+                applyCookies(conn);
+                byte[] data = body.getBytes(StandardCharsets.UTF_8);
+                OutputStream os = conn.getOutputStream();
+                os.write(data); os.flush(); os.close();
+                int code = conn.getResponseCode();
+                saveCookies(conn);
+                if (code == 200) return read(conn);
+                drain(conn);
+                if (code != 403) return null;
+                // 403 = 会话校验：带新 Cookie 重试
+            } finally { if (conn != null) conn.disconnect(); }
+        }
+        return null;
     }
 
     private static String read(HttpURLConnection conn) throws Exception {
