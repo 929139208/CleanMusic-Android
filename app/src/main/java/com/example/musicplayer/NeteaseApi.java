@@ -22,6 +22,7 @@ import java.util.Map;
 import java.util.regex.Pattern;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 网易云音源（无损优先）。
@@ -214,7 +215,8 @@ public class NeteaseApi {
                 // 1) GD 音乐台 FLAC（串行执行，避免并发触发 503）
                 final String[] holder = new String[1];
                 try {
-                    GD_POOL.submit(() -> holder[0] = gdMirrorFlac(sid)).get();
+                    // 限时 3.5s：GD 镜像 503 退避重试最坏可达 27s，超时直接走下一线路
+                    GD_POOL.submit(() -> holder[0] = gdMirrorFlac(sid)).get(3500, TimeUnit.MILLISECONDS);
                 } catch (Throwable ignored) {}
                 if (holder[0] != null && holder[0].startsWith("http")) {
                     s.qualityTag = verifyQuality(holder[0], "无损FLAC", sid);
