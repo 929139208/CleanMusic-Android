@@ -252,12 +252,12 @@ public final class ThemeManager {
             int id = v.getId();
             int color = main;
             if (id == R.id.tvArtist || id == R.id.lyricStatus || id == R.id.songArtist
-                    || id == R.id.songDur || id == R.id.songIndex || id == R.id.btnClearHistory) {
+                    || id == R.id.songDur || id == R.id.songIndex || id == R.id.btnClearHistory
+                    || id == R.id.tvSearchHint) {
                 color = sub;
             } else if (id == R.id.btnRescan || id == R.id.btnPlayAll || id == R.id.btnMatch
                     || id == R.id.btnLocalMusic || id == R.id.btnFavorites || id == R.id.btnMore
-                    || id == R.id.btnSearchLocal || id == R.id.btnSearchOnline
-                    || id == R.id.btnSearchLossless
+                    || id == R.id.btnSearchAll
                     || id == R.id.btnPlay || id == R.id.btnPrev || id == R.id.btnNext) {
                 color = ac;
             }
