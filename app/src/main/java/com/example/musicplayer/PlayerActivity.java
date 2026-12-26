@@ -134,6 +134,20 @@ public class PlayerActivity extends AppCompatActivity
     private long statusUntil = 0;
     private Uri pendingOpenUri = null;   // 从文件管理器点开音频文件时传入
 
+    /** 遥控器媒体键 -> 播放控制（电视 / 盒子 / 投影仪上用方向键 + 确认键操作界面） */
+    private final TvSupport.Keys tvKeys = new TvSupport.Keys() {
+        @Override public void togglePlay() { if (service != null) service.toggle(); }
+        @Override public void next() { if (service != null) service.next(); }
+        @Override public void prev() { if (service != null) service.prev(); }
+        @Override public void seekBy(int ms) {
+            if (service == null) return;
+            int dur = service.getDuration();
+            int pos = service.getPosition() + ms;
+            service.seekTo(Math.max(0, dur > 0 ? Math.min(dur, pos) : pos));
+        }
+        @Override public void openMenu() { showMoreDialog(); }
+    };
+
     private final ServiceConnection conn = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder b) {
             service = ((PlaybackService.Bind) b).getService();
@@ -161,6 +175,7 @@ public class PlayerActivity extends AppCompatActivity
 
         setContentView(R.layout.activity_player);
         bindViews();
+        TvSupport.install(this);   // 遥控器焦点 / 媒体键 / 电视字号（须在 bindViews 之后）
         applyNight();
         // 转屏重建：恢复之前所在的页面与搜索状态（播放由 Service 承载，不受影响）
         final int restoreTab = savedInstanceState == null ? TAB_LIST
@@ -336,6 +351,7 @@ public class PlayerActivity extends AppCompatActivity
                             : LayoutInflater.from(PlayerActivity.this).inflate(R.layout.item_sheet_header, parent, false);
                     ((TextView) v).setText((String) item);
                     ((TextView) v).setTextColor(ThemeManager.accent(PlayerActivity.this));
+                    TvSupport.scaleItem(v);
                     return v;
                 }
                 View v = cv != null && cv.findViewById(R.id.tvSheetName) != null ? cv
@@ -347,6 +363,7 @@ public class PlayerActivity extends AppCompatActivity
                 name.setTextColor(ThemeManager.textMain(PlayerActivity.this));
                 count.setText(p.count > 0 ? p.count + "首" : "");
                 count.setTextColor(ThemeManager.textSub(PlayerActivity.this));
+                TvSupport.scaleItem(v);
                 return v;
             }
         };
@@ -484,6 +501,7 @@ public class PlayerActivity extends AppCompatActivity
                         ? ThemeManager.accent(this) : ThemeManager.textMain(this));
             }
             tabLabels[i].setBackground(ThemeManager.tabBg(this, sel));
+            TvSupport.highlight(tabLabels[i]);  // tab 背景重设后补回遥控器焦点描边
         }
         if (tab == TAB_LIST) refreshSongAdapter();
         if (tab == TAB_SHEETS && sheets.isEmpty()) loadSheets();
@@ -536,6 +554,13 @@ public class PlayerActivity extends AppCompatActivity
             }
         }
         return super.dispatchTouchEvent(ev);
+    }
+
+    /** 遥控器媒体键；方向键 / 确认键交给系统焦点机制（控件已可聚焦） */
+    @Override public boolean dispatchKeyEvent(KeyEvent ev) {
+        boolean typing = getCurrentFocus() instanceof EditText;
+        if (TvSupport.onKey(tvKeys, ev, typing)) return true;
+        return super.dispatchKeyEvent(ev);
     }
 
     private void requestPermissionsThenScan() {
@@ -892,6 +917,8 @@ public class PlayerActivity extends AppCompatActivity
                 etSearch.setText(q);
                 doSearch();
             });
+            TvSupport.makeFocusable(chip);   // 历史关键词可用遥控器方向键选中并直接搜索
+            TvSupport.scaleItem(chip);
             historyRow.addView(chip);
         }
     }
@@ -1046,6 +1073,7 @@ public class PlayerActivity extends AppCompatActivity
                     .setTextColor(ThemeManager.textSub(PlayerActivity.this));
             ((TextView) v.findViewById(R.id.songIndex))
                     .setTextColor(ThemeManager.textSub(PlayerActivity.this));
+            TvSupport.scaleItem(v);   // 电视远距离观看：列表项文字放大
             return v;
         }
     }
