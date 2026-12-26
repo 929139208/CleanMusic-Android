@@ -46,6 +46,9 @@ public class NeteaseApi {
 
     // 镜像对并发敏感：串行化 + 短缓存 + 失败退避，避免 503
     private static final ExecutorService GD_POOL = Executors.newSingleThreadExecutor();
+    /** GD 镜像不可用时自适应冷却：连续 2 次失败后 60s 内直接走官方快通道，避免每首歌白等 */
+    private static volatile long gdCooldownUntil = 0;
+    private static int gdFailStreak = 0;
     private static final ExecutorService POOL = Executors.newFixedThreadPool(3);
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
@@ -212,25 +215,25 @@ public class NeteaseApi {
                 String sid = songId(s);
                 if (sid.isEmpty()) { fallback(s, cb); return; }
 
-                // 1) GD 音乐台 FLAC（串行执行，避免并发触发 503）
+                // 1) GD 音乐台 FLAC（串行执行，避免并发触发 503；连续失败自动冷却）
                 final String[] holder = new String[1];
-                try {
-                    // 限时 3.5s：GD 镜像 503 退避重试最坏可达 27s，超时直接走下一线路
-                    GD_POOL.submit(() -> holder[0] = gdMirrorFlac(sid)).get(3500, TimeUnit.MILLISECONDS);
-                } catch (Throwable ignored) {}
-                if (holder[0] != null && holder[0].startsWith("http")) {
-                    s.qualityTag = verifyQuality(holder[0], "无损FLAC", sid);
-                    deliverString(cb, holder[0], null); return;
+                boolean tryGd = System.currentTimeMillis() >= gdCooldownUntil;
+                if (tryGd) {
+                    try {
+                        GD_POOL.submit(() -> holder[0] = gdMirrorFlac(sid)).get(900, TimeUnit.MILLISECONDS);
+                    } catch (Throwable ignored) {}
+                    if (holder[0] != null && holder[0].startsWith("http")) {
+                        gdFailStreak = 0;
+                        s.qualityTag = verifyQuality(holder[0], "无损FLAC", sid);
+                        deliverString(cb, holder[0], null); return;
+                    }
+                    if (++gdFailStreak >= 2) {
+                        gdCooldownUntil = System.currentTimeMillis() + 60_000L;
+                        gdFailStreak = 0;
+                    }
                 }
 
-                // 2) 海棠镜像（musicdl 线路，可能给真 FLAC），过真实性校验
-                String[] hit = mirrorRoute(sid, 0);
-                if (hit != null && hit[0].startsWith("http")) {
-                    s.qualityTag = verifyQuality(hit[0], hit[1], sid);
-                    deliverString(cb, hit[0], null); return;
-                }
-
-                // 3) 官方播放地址 exhigh（未登录一般 320K）
+                // 2) 官方播放地址 exhigh（实测 0.1~0.2s，未登录一般 320K，响应自带 size 可判试听）
                 String body = "ids=[" + sid + "]&level=exhigh&encodeType=mp3";
                 String resp = request(PLAYER_API + "?ids=%5B" + sid + "%5D&level=exhigh&encodeType=mp3",
                         "POST", body, "https://music.163.com/", null);
@@ -238,13 +241,22 @@ public class NeteaseApi {
                     JSONObject o = new JSONObject(resp);
                     JSONArray data = o.optJSONArray("data");
                     if (data != null && data.length() > 0) {
-                        String url = data.optJSONObject(0).optString("url");
-                        if (url.startsWith("http")) {
-                            int br = data.optJSONObject(0).optInt("br", 0);
+                        JSONObject d0 = data.optJSONObject(0);
+                        String url = d0 == null ? "" : d0.optString("url", "");
+                        long size = d0 == null ? 0 : d0.optLong("size", 0);
+                        if (url.startsWith("http") && !(size > 0 && size < 1_200_000L)) {
+                            int br = d0.optInt("br", 0);
                             s.qualityTag = br >= 320000 ? "320K" : (br >= 192000 ? "192K" : "128K");
                             deliverString(cb, url, null); return;
                         }
                     }
+                }
+
+                // 3) 海棠镜像（musicdl 线路，可能给真 FLAC），过真实性校验
+                String[] hit = mirrorRoute(sid, 0);
+                if (hit != null && hit[0].startsWith("http")) {
+                    s.qualityTag = verifyQuality(hit[0], hit[1], sid);
+                    deliverString(cb, hit[0], null); return;
                 }
 
                 // 4) 其它备用线路（官方无损 → bugpk），继续兜底
