@@ -41,6 +41,7 @@ public class NeteaseApi {
     private static final String PLAYER_API = "https://music.163.com/api/song/enhance/player/url/v1";
     private static final String LYRIC_API = "https://music.163.com/api/song/lyric";
     private static final String OUTER = "https://music.163.com/song/media/outer/url?id=%s.mp3";
+    private static final String METING_API = "https://api.qijieya.cn/meting/";
     private static final String GD_API = "https://music-api.gdstudio.xyz/api.php";
     private static final String GD_REFERER = "https://music.gdstudio.xyz/";
 
@@ -207,15 +208,50 @@ public class NeteaseApi {
     }
 
     /**
-     * 解析播放直链：GD 镜像 FLAC → 官方 320K → 官方外链 128K → 歌曲海兜底。
+     * 解析播放直链（快失败版）：官方 320K → GD 无损 → 海棠/bugpk/官方无损（按真实大小过滤试听）。
+     * 网易云只给试听或全失败时立刻回调 null，交给上层改走主站完整源，不再逐条线路白等。
      */
     public static void resolveUrl(final Song s, final MusicApi.StringCallback cb) {
         POOL.execute(() -> {
             try {
                 String sid = songId(s);
-                if (sid.isEmpty()) { fallback(s, cb); return; }
+                if (sid.isEmpty()) { deliverString(cb, null, "缺少歌曲 ID"); return; }
 
-                // 1) GD 音乐台 FLAC（串行执行，避免并发触发 503；连续失败自动冷却）
+                // 1) 官方播放地址 exhigh（实测 0.15s，响应自带 size 可判试听）
+                String body = "ids=[" + sid + "]&level=exhigh&encodeType=mp3";
+                String resp = request(PLAYER_API + "?ids=%5B" + sid + "%5D&level=exhigh&encodeType=mp3",
+                        "POST", body, "https://music.163.com/", null);
+                boolean trial = false;
+                if (resp != null) {
+                    JSONObject o = new JSONObject(resp);
+                    JSONArray data = o.optJSONArray("data");
+                    if (data != null && data.length() > 0) {
+                        JSONObject d0 = data.optJSONObject(0);
+                        String url = d0 == null ? "" : d0.optString("url", "");
+                        long size = d0 == null ? 0 : d0.optLong("size", 0);
+                        if (url.startsWith("http") && !(size > 0 && size < 1_200_000L)) {
+                            int br = d0.optInt("br", 0);
+                            s.qualityTag = br >= 320000 ? "320K" : (br >= 192000 ? "192K" : "128K");
+                            deliverString(cb, url, null); return;
+                        }
+                        if (url.startsWith("http") && size < 1_200_000L) trial = true;
+                    }
+                }
+                // 官方明确只给试听：说明是 VIP 版权歌，先试 meting 快捷完整源（实测 0.5s 返回完整 MP3），
+                // 拿不到再交给上层主站完整源
+                if (trial) {
+                    String full = metingFullUrl(sid);
+                    if (full != null) { s.qualityTag = "320K"; deliverString(cb, full, null); return; }
+                    deliverString(cb, null, "网易云仅提供试听");
+                    return;
+                }
+                // 官方没给出地址（风控/地区）：同样先试 meting 快捷完整源
+                {
+                    String full = metingFullUrl(sid);
+                    if (full != null) { s.qualityTag = "320K"; deliverString(cb, full, null); return; }
+                }
+
+                // 2) GD 音乐台 FLAC（串行执行，避免并发触发 503；连续失败自动冷却）
                 final String[] holder = new String[1];
                 boolean tryGd = System.currentTimeMillis() >= gdCooldownUntil;
                 if (tryGd) {
@@ -233,53 +269,81 @@ public class NeteaseApi {
                     }
                 }
 
-                // 2) 官方播放地址 exhigh（实测 0.1~0.2s，未登录一般 320K，响应自带 size 可判试听）
-                String body = "ids=[" + sid + "]&level=exhigh&encodeType=mp3";
-                String resp = request(PLAYER_API + "?ids=%5B" + sid + "%5D&level=exhigh&encodeType=mp3",
-                        "POST", body, "https://music.163.com/", null);
-                if (resp != null) {
-                    JSONObject o = new JSONObject(resp);
-                    JSONArray data = o.optJSONArray("data");
-                    if (data != null && data.length() > 0) {
-                        JSONObject d0 = data.optJSONObject(0);
-                        String url = d0 == null ? "" : d0.optString("url", "");
-                        long size = d0 == null ? 0 : d0.optLong("size", 0);
-                        if (url.startsWith("http") && !(size > 0 && size < 1_200_000L)) {
-                            int br = d0.optInt("br", 0);
-                            s.qualityTag = br >= 320000 ? "320K" : (br >= 192000 ? "192K" : "128K");
-                            deliverString(cb, url, null); return;
-                        }
-                    }
+                // 3) 海棠 / bugpk / 官方无损：按响应里声明的文件大小先过滤试听，全部不成直接失败
+                int[] routes = {0, 1, 2};
+                for (int route : routes) {
+                    RouteHit hit = mirrorRoute(sid, route);
+                    if (hit == null || hit.url == null || !hit.url.startsWith("http")) continue;
+                    if (hit.sizeMb > 0 && hit.sizeMb * 1024 * 1024 < 2_400_000L) continue;  // 试听/截断
+                    if (hit.sizeMb < 0 && looksPreviewByRange(hit.url)) continue;           // 大小未知时探一次
+                    s.qualityTag = verifyQuality(hit.url, hit.tag, sid);
+                    deliverString(cb, hit.url, null); return;
                 }
 
-                // 3) 海棠镜像（musicdl 线路，可能给真 FLAC），过真实性校验
-                String[] hit = mirrorRoute(sid, 0);
-                if (hit != null && hit[0].startsWith("http")) {
-                    s.qualityTag = verifyQuality(hit[0], hit[1], sid);
-                    deliverString(cb, hit[0], null); return;
-                }
-
-                // 4) 其它备用线路（官方无损 → bugpk），继续兜底
-                int[] moreRoutes = {2, 1};
-                for (int route : moreRoutes) {
-                    String[] r = mirrorRoute(sid, route);
-                    if (r != null && r[0].startsWith("http")) {
-                        s.qualityTag = verifyQuality(r[0], r[1], sid);
-                        deliverString(cb, r[0], null); return;
-                    }
-                }
-
-                // 5) 官方外链 128K
-                String outer = String.format(OUTER, sid);
-                if (probe(outer)) { s.qualityTag = "128K"; deliverString(cb, outer, null); return; }
-
-                // 4) 三级都失败 → 歌曲海兜底
-                fallback(s, cb);
+                // 4) 都没拿到完整版：交给上层（MusicApi.resolveMainFull → 主站完整源）
+                deliverString(cb, null, "网易云未给出完整音源");
             } catch (Throwable e) {
                 Log.e(TAG, "resolveUrl failed", e);
-                fallback(s, cb);
+                deliverString(cb, null, "网易云解析失败");
             }
         });
+    }
+
+    /** 线路返回：url + 声称档位 + 声明文件大小（MB，未知为 -1） */
+    private static final class RouteHit {
+        final String url, tag;
+        final double sizeMb;
+        RouteHit(String url, String tag, double sizeMb) {
+            this.url = url; this.tag = tag; this.sizeMb = sizeMb;
+        }
+    }
+
+    /** 解析 "0.46 MB" / "8.2MB" / "0B" / "812KB" 之类的大小字符串为 MB，失败返回 -1 */
+    private static double parseSizeMb(String s) {
+        if (s == null) return -1;
+        String t = s.trim().toUpperCase();
+        java.util.regex.Matcher m = Pattern.compile("([0-9]+(?:\\.[0-9]+)?)\\s*(TB|GB|MB|KB|B)").matcher(t);
+        if (!m.find()) return -1;
+        try {
+            double v = Double.parseDouble(m.group(1));
+            switch (m.group(2)) {
+                case "TB": return v * 1024 * 1024;
+                case "GB": return v * 1024;
+                case "MB": return v;
+                case "KB": return v / 1024.0;
+                default: return v / (1024.0 * 1024.0);
+            }
+        } catch (Throwable e) { return -1; }
+    }
+
+    /** 线路没声明大小时，用 Range bytes=0-0 读真实总长判断是否试听（<1.2MB） */
+    private static boolean looksPreviewByRange(String url) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(2500);
+            conn.setReadTimeout(2500);
+            conn.setInstanceFollowRedirects(true);
+            conn.setRequestProperty("User-Agent", UA);
+            conn.setRequestProperty("Range", "bytes=0-0");
+            int code = conn.getResponseCode();
+            if (code != 200 && code != 206) return false;
+            long total = 0;
+            String cr = conn.getHeaderField("Content-Range");
+            if (cr != null) {
+                int slash = cr.lastIndexOf('/');
+                if (slash >= 0) {
+                    try { total = Long.parseLong(cr.substring(slash + 1).trim()); } catch (Throwable ignore) {}
+                }
+            }
+            if (total <= 0) {
+                try { total = Long.parseLong(conn.getHeaderField("Content-Length")); } catch (Throwable ignore) {}
+            }
+            return total > 0 && total < 1_200_000L;
+        } catch (Throwable e) {
+            return false;
+        } finally { if (conn != null) conn.disconnect(); }
     }
 
     /** 封面：搜索结果已带 picUrl，直接返回；否则回调 null 让上层走默认图 */
@@ -351,13 +415,13 @@ public class NeteaseApi {
 
     /**
      * 备用线路（借鉴 musicdl 的多线路思路）：每条线路都可能随时失效，逐个尝试。
-     * 返回 {"url":..., "tag":...}；tag 是线路声称的档位，需再经 verifyQuality 校验。
+     * 返回 url + 线路声称的档位 + 响应里声明的文件大小（MB，未知为 -1，用于先过滤试听片段）。
      */
-    private static String[] mirrorRoute(String sid, int route) {
+    private static RouteHit mirrorRoute(String sid, int route) {
         try {
             String resp = null;
             if (route == 0) {
-                // 海棠 API：?id=&level=lossless&type=json
+                // 海棠 API：?id=&level=lossless&type=json（size 形如 "0.46 MB" / "31.2 MB"）
                 resp = request("https://musicapi.haitangw.net/music/wy.php?id=" + sid
                         + "&level=lossless&type=json", "GET", null, "https://music.163.com/", null);
                 if (resp != null) {
@@ -366,21 +430,21 @@ public class NeteaseApi {
                     if (d != null) {
                         String u = d.optString("url", "");
                         String q = d.optString("quality", "");
-                        if (u.startsWith("http")) return new String[]{u, q, "海棠"};
+                        if (u.startsWith("http")) return new RouteHit(u, q, parseSizeMb(d.optString("size", "")));
                     }
                 }
             } else if (route == 1) {
-                // bugpk：ids=&level=lossless&type=json
+                // bugpk：ids=&level=lossless&type=json（size 形如 "8.22MB" / "0B"）
                 resp = request("https://api.bugpk.com/api/163_music?ids=" + sid
                         + "&level=lossless&type=json", "GET", null, "https://music.163.com/", null);
                 if (resp != null) {
                     JSONObject o = new JSONObject(resp);
                     String u = o.optString("url", "");
                     String lv = o.optString("level", "");
-                    if (u.startsWith("http")) return new String[]{u, lv, "bugpk"};
+                    if (u.startsWith("http")) return new RouteHit(u, lv, parseSizeMb(o.optString("size", "")));
                 }
             } else if (route == 2) {
-                // 官方 eapi hi-res（未登录可能只给 320K，靠校验兜底）
+                // 官方 eapi hi-res（未登录可能只给 320K，响应带 size 字节数）
                 String body = "ids=[" + sid + "]&level=lossless&encodeType=flac";
                 resp = request("https://music.163.com/api/song/enhance/player/url/v1?ids=%5B"
                         + sid + "%5D&level=lossless&encodeType=flac", "POST", body,
@@ -392,7 +456,9 @@ public class NeteaseApi {
                         String u = d != null ? d.optString("url", "") : "";
                         if (u.startsWith("http")) {
                             int br = d.optInt("br", 0);
-                            return new String[]{u, br >= 900000 ? "无损FLAC" : "高码率", "官方无损"};
+                            long size = d.optLong("size", 0);
+                            double mb = size > 0 ? size / (1024.0 * 1024.0) : -1;
+                            return new RouteHit(u, br >= 900000 ? "无损FLAC" : "高码率", mb);
                         }
                     }
                 }
@@ -461,26 +527,49 @@ public class NeteaseApi {
         return 0;
     }
 
-    private static void backoff(int attempt) {
-        try { Thread.sleep(attempt == 0 ? 1200L : 2200L); } catch (InterruptedException ignored) {}
-    }
-
-    /** 歌曲海兜底：按歌名歌手搜，取最匹配的一首解析直链 */
-    private static void fallback(final Song s, final MusicApi.StringCallback cb) {
-        String q = s == null || s.title == null ? "" : s.title.replaceAll("[（(].*?[)）]", "").trim();
-        if (q.isEmpty()) { deliverString(cb, null, "播放地址失效"); return; }
-        GequhaiApi.search(q, (list, err) -> {
-            if (list == null || list.isEmpty()) { deliverString(cb, null, "播放地址失效"); return; }
-            Song hit = list.get(0);
-            // 尽量挑歌手匹配的
-            if (s.artist != null) {
-                String want = s.artist.toLowerCase();
-                for (Song c : list) {
-                    if (c.artist != null && c.artist.toLowerCase().contains(want)) { hit = c; break; }
+    /**
+     * 快捷完整源：meting 接口（api.qijieya.cn）302 跳转到网易云完整音频。
+     * 用 Range bytes=0-0 读真实总长（不走整首下载），>=1.2MB 且不是 html 才算拿到完整版；
+     * 实测 VIP 歌 0.4~1.2s 返回 7~24MB 完整 MP3。拿不到返回 null（由调用方兜底）。
+     */
+    public static String metingFullUrl(String sid) {
+        if (sid == null || sid.isEmpty()) return null;
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(METING_API + "?type=url&id=" + sid).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(4000);
+            conn.setReadTimeout(5000);
+            conn.setInstanceFollowRedirects(true);
+            conn.setRequestProperty("User-Agent", UA);
+            conn.setRequestProperty("Range", "bytes=0-0");
+            int code = conn.getResponseCode();
+            if (code != 200 && code != 206) return null;
+            long total = 0;
+            String cr = conn.getHeaderField("Content-Range");
+            if (cr != null) {
+                int slash = cr.lastIndexOf('/');
+                if (slash >= 0) {
+                    try { total = Long.parseLong(cr.substring(slash + 1).trim()); } catch (Throwable ignore) {}
                 }
             }
-            GequhaiApi.resolveUrl(hit, cb);
-        });
+            if (total <= 0) {
+                try { total = Long.parseLong(conn.getHeaderField("Content-Length")); } catch (Throwable ignore) {}
+            }
+            if (total < 1_200_000L) return null;
+            String ct = conn.getHeaderField("Content-Type");
+            if (ct != null && ct.toLowerCase().contains("text/html")) return null;
+            URL fin = conn.getURL();
+            String u = fin == null ? null : fin.toString();
+            if (u == null || !u.startsWith("http") || u.contains("api.qijieya.cn")) return null;
+            return u;
+        } catch (Throwable e) {
+            return null;
+        } finally { if (conn != null) conn.disconnect(); }
+    }
+
+    private static void backoff(int attempt) {
+        try { Thread.sleep(attempt == 0 ? 1200L : 2200L); } catch (InterruptedException ignored) {}
     }
 
     private static String songId(Song s) {
@@ -488,23 +577,6 @@ public class NeteaseApi {
         if (s.songId != null && !s.songId.isEmpty()) return s.songId;
         if (s.id > 0) return String.valueOf(s.id);
         return "";
-    }
-
-    private static boolean probe(String url) {
-        HttpURLConnection conn = null;
-        try {
-            conn = (HttpURLConnection) new URL(url).openConnection();
-            conn.setRequestMethod("HEAD");
-            conn.setConnectTimeout(8000);
-            conn.setReadTimeout(8000);
-            conn.setInstanceFollowRedirects(true);
-            conn.setRequestProperty("User-Agent", UA);
-            conn.setRequestProperty("Referer", "https://music.163.com/");
-            int code = conn.getResponseCode();
-            return code == 200 || code == 302;
-        } catch (Throwable e) {
-            return false;
-        } finally { if (conn != null) conn.disconnect(); }
     }
 
     /** 通用 HTTP 请求。body 为 null 时 GET，否则 POST（表单）。extraAccept 可追加自定义头。 */
