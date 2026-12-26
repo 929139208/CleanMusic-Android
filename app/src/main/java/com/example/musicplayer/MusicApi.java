@@ -217,10 +217,14 @@ public class MusicApi {
         return list;
     }
 
-    /** 播放直链有时效，每次播放前都要重新取。按音源分流，主站失败可用备用音源兜底 */
+    /** 播放直链有时效，每次播放前都要重新取。按音源分流，主站失败或给试听片段时自动换源 */
     public static void resolveUrl(final Song s, final StringCallback cb) {
         if (isNetease(s)) { NeteaseApi.resolveUrl(s, cb); return; }
-        if (isBackup(s)) { GequhaiApi.resolveUrl(s, cb); return; }
+        if (isBackup(s)) { GequhaiApi.resolveUrl(s, (url, err) -> {
+            if (url != null && isPreviewClip(url, s)) {
+                upgradeFromPreview(s, cb, url);
+            } else deliverString(cb, url, err);
+        }); return; }
         POOL.execute(() -> {
             try {
                 String body = "types=url&id=" + enc(nullToEmpty(s.urlId))
@@ -228,19 +232,83 @@ public class MusicApi {
                         + "&sign=" + enc(nullToEmpty(s.sign));
                 String resp = post(body);
                 String url = extractUrl(resp);
-                if (url != null) { deliverString(cb, url, null); return; }
-                // 主站直链失效 —— 用歌名去备用音源兜底重搜
-                fallbackResolve(s, cb, 0);
+                if (url != null) {
+                    if (!isPreviewClip(url, s)) { deliverString(cb, url, null); return; }
+                    // 主站只给试听片段 → 自动换网易云无损/320K 完整源
+                    upgradeFromPreview(s, cb, url);
+                    return;
+                }
+                // 主站直链失效 —— 先试无损源，再走备用音源兜底
+                upgradeFromPreview(s, cb, null);
             } catch (Throwable e) {
                 Log.e(TAG, "resolveUrl failed", e);
-                fallbackResolve(s, cb, 0);
+                upgradeFromPreview(s, cb, null);
             }
         });
     }
 
+    /**
+     * 试听片段检测：Range bytes=0-0 取真实总长度，明显过短（<1.2MB，约 30s@320K / 75s@128K）
+     * 且歌曲本身不是短音频时判为试听/截断片段。探测失败时不误杀，按正常链接放行。
+     */
+    private static boolean isPreviewClip(String url, Song song) {
+        if (url == null || !url.startsWith("http")) return false;
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(6000);
+            conn.setReadTimeout(6000);
+            conn.setInstanceFollowRedirects(true);
+            conn.setRequestProperty("User-Agent",
+                    "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36");
+            conn.setRequestProperty("Range", "bytes=0-0");
+            int code = conn.getResponseCode();
+            if (code != 200 && code != 206) return false;
+            long total = 0;
+            String cr = conn.getHeaderField("Content-Range");
+            if (cr != null) {
+                int slash = cr.lastIndexOf('/');
+                if (slash >= 0) {
+                    try { total = Long.parseLong(cr.substring(slash + 1).trim()); } catch (Throwable ignore) {}
+                }
+            }
+            if (total <= 0) {
+                try { total = Long.parseLong(conn.getHeaderField("Content-Length")); } catch (Throwable ignore) {}
+            }
+            if (total <= 0) return false;
+            // 已知时长且明显是短音频（<120s）时不拦截；未知时长按 1.2MB 阈值判断
+            long dur = song == null ? 0 : song.duration;
+            if (dur > 0 && dur < 120000L) return false;
+            return total < 1_200_000L;
+        } catch (Throwable e) {
+            return false;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    /** 试听片段/主站失效时升级到网易云无损源，仍失败再用歌曲海兜底 */
+    private static void upgradeFromPreview(final Song s, final StringCallback cb, final String fallbackUrl) {
+        final String numericId = (s != null && s.songId != null) ? s.songId : "";
+        boolean canUseNetease = "netease".equalsIgnoreCase(nullToEmpty(s == null ? null : s.source))
+                || numericId.matches("\\d{6,}");
+        if (canUseNetease) {
+            NeteaseApi.resolveUrl(s, (url, err) -> {
+                if (url != null && !isPreviewClip(url, s)) { deliverString(cb, url, null); return; }
+                if (fallbackUrl != null) { deliverString(cb, fallbackUrl, null); return; }
+                fallbackResolve(s, cb, 0);
+            });
+        } else if (fallbackUrl != null) {
+            deliverString(cb, fallbackUrl, null);
+        } else {
+            fallbackResolve(s, cb, 0);
+        }
+    }
+
     /** 强制走备用音源解析直链（在线歌主站直链播放失败时调用） */
     public static void resolveUrlFromBackup(final Song s, final StringCallback cb) {
-        fallbackResolve(s, cb, 0);
+        upgradeFromPreview(s, cb, null);
     }
 
     /** 备用音源兜底：按歌名(去括号)搜索，取第一条后解析目标字段 */
