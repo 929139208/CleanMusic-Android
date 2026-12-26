@@ -10,8 +10,8 @@ android {
         applicationId "com.example.musicplayer"
         minSdk 21
         targetSdk 34
-        versionCode 91
-        versionName "10.26"
+        versionCode 92
+        versionName "10.27"
     }
 
     buildTypes {
